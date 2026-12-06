@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neuroqwen"
+version = "9.1.0"
+description = "Fully local personal memory client: persistent synaptic weight surgery on MLX models, no embeddings and no RAG"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+license = { text = "MIT" }
+keywords = ["mlx", "apple-silicon", "memory", "local-first", "llm", "mcp", "engram"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: MacOS X",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Kept in lockstep with requirements.txt, which carries the exact pins used for
+# recall parity against the legacy tree. Install from requirements.txt for a
+# reproducible environment; this list is the loose dependency contract.
+dependencies = [
+  "mlx>=0.32.4,<0.33 ; sys_platform == 'darwin'",
+  "mlx[cpu]>=0.32.4,<0.33 ; sys_platform == 'linux'",
+  "mlx>=0.32.4,<0.33 ; sys_platform == 'win32'",
+  "mlx-lm>=0.32.2,<0.33",
+  "numpy>=2.0",
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "transformers>=5.0",
+  "tokenizers>=0.21",
+  "safetensors>=0.5",
+  "huggingface-hub>=0.26",
+  "sentencepiece>=0.2",
+  "protobuf>=5",
+  "jinja2>=3.1",
+  "pydantic>=2.9",
+  "psutil>=7.0",
+]
+
+[project.optional-dependencies]
+# Desktop tray. Never installed for headless Linux deployments.
+tray = [
+  "rumps>=0.4.0 ; sys_platform == 'darwin'",
+  "pystray>=0.19.5 ; sys_platform != 'darwin'",
+  "pillow>=11.0.0 ; sys_platform != 'darwin'",
+]
+build = ["pyinstaller>=6.11"]
+
+[project.scripts]
+# Desktop/headless launcher (tray on a desktop session, plain server otherwise).
+neuroqwen = "neuroqwen.launcher:main"
+# Scripting surface: paths, models, lobes, ingest, recall, chat.
+neuroqwen-cli = "neuroqwen.cli:main"
+# Server only, no tray, no single-instance lock.
+neuroqwen-server = "neuroqwen.server:main"
+# Zero-dependency MCP stdio bridge for Codex / Claude Code / Antigravity.
+neuroqwen-mcp = "neuroqwen.mcp_stdio:main"
+
+[project.urls]
+Homepage = "https://github.com/nexusonelw/neuroqwen-memory"
+Source = "https://github.com/nexusonelw/neuroqwen-memory"
+Releases = "https://github.com/nexusonelw/neuroqwen-memory/releases"
+Issues = "https://github.com/nexusonelw/neuroqwen-memory/issues"
+
+[tool.setuptools]
+packages = ["neuroqwen"]
+
+[tool.setuptools.package-data]
+neuroqwen = ["py.typed"]

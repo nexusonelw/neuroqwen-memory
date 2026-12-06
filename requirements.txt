@@ -1,0 +1,31 @@
+# NeuroQwen v9 — pure-v9 runtime, pinned for bit-identical recall parity with the
+# legacy dual-engine tree (.venv at the repo root: mlx 0.32.4 / mlx-lm 0.32.2).
+#
+# mlx 0.32.4 ships native wheels for all three targets:
+#   macOS arm64 (needs mlx-metal, pulled automatically on Darwin)
+#   manylinux_2_35 x86_64 / aarch64  (needs the [cpu] extra)
+#   win_amd64 / win_arm64            (CPU backend is bundled in the base wheel)
+mlx==0.32.4 ; sys_platform == "darwin"
+mlx[cpu]==0.32.4 ; sys_platform == "linux"
+mlx==0.32.4 ; sys_platform == "win32"
+mlx-lm==0.32.2
+
+numpy==2.5.5
+fastapi==0.165.0
+uvicorn==0.54.0
+transformers==5.24.0
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface-hub==2.4.0
+sentencepiece==0.2.3
+protobuf==7.36.2
+jinja2==3.1.6
+pydantic==2.14.4
+
+# Cross-platform process/memory telemetry (replaces Metal-only mx.get_active_memory)
+psutil>=7.0.0
+
+# Desktop tray (never installed in headless/Linux server deployments)
+rumps>=0.4.0 ; sys_platform == "darwin"
+pystray>=0.19.5 ; sys_platform != "darwin"
+pillow>=11.0.0 ; sys_platform != "darwin"

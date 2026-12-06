@@ -1,0 +1,59 @@
+# ---------------------------------------------------------------------------
+# Virtualenvs / build output
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.spec.bak
+
+# ---------------------------------------------------------------------------
+# Runtime data & model weights are NEVER part of the source tree.
+# `brain_state_v9/` is the user's personal memory vault (engram indices, SQLite
+# archive, synaptic fields). It stays on the machine that produced it.
+# ---------------------------------------------------------------------------
+data/
+models/
+brain_state/
+brain_state_v9/
+*.safetensors
+*.gguf
+*.npz
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Per-machine model registry / lobe snapshots
+models_registry.json
+synapse_registry.json
+
+# ---------------------------------------------------------------------------
+# Local-only verification harnesses.
+# These are wired to one developer's personal memory archive (absolute model
+# cache paths, real lobe ids, real ingested personal notes). They are not
+# runnable anywhere else and must not be published.
+# ---------------------------------------------------------------------------
+tests/verify_engram_v9.py
+tests/verify_multimodel_gemma4.py
+docs/parity_report.json
+
+# ---------------------------------------------------------------------------
+# Editor / OS / agent scratch state
+# ---------------------------------------------------------------------------
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.idea/
+.vscode/
+*.swp
+.pi-glla/
+.compare_work/
+.claude/

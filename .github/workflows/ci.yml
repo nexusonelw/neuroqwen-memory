@@ -1,0 +1,90 @@
+name: CI
+
+# Fast gate on every push and PR. Neither job loads a model, so the whole run is
+# seconds of compute: the architecture linter is static, and the unit suite is
+# built to stay model-free on purpose.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint + tests (macOS arm64, py${{ matrix.python-version }})
+    runs-on: macos-15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          uv venv .venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python -e ".[tray]"
+
+      - name: Architecture linter
+        run: .venv/bin/python tools/lint_invariants.py
+
+      - name: Unit tests
+        run: .venv/bin/python -m unittest discover -s tests -p "test_*.py" -v
+
+  # The frozen bundle is what users actually run, so a broken PyInstaller spec is
+  # a release-blocking bug. This proves the .app still builds, without publishing
+  # anything or uploading a ~700 MB artifact on every push.
+  bundle:
+    name: app bundle builds
+    runs-on: macos-15
+    timeout-minutes: 45
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[tray,build]"
+
+      - name: Freeze NeuroQwen.app
+        run: packaging/build_macos.sh
+
+      - name: Check the bundle looks right
+        run: |
+          set -euo pipefail
+          test -d dist/NeuroQwen.app
+          test -x dist/NeuroQwen.app/Contents/MacOS/NeuroQwen
+          /usr/libexec/PlistBuddy -c 'Print :LSUIElement' dist/NeuroQwen.app/Contents/Info.plist
+          du -sh dist/NeuroQwen.app

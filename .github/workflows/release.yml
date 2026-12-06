@@ -1,0 +1,164 @@
+name: Release (macOS arm64)
+
+# Publishes the only build that is supported: macOS 14+ on Apple Silicon.
+#
+# PyInstaller cannot cross-compile and neither can the MLX backend libraries, so
+# the bundle has to be frozen on an arm64 macOS host. GitHub's macos-15 runners
+# are arm64; if that label is ever retired, bump it to the next arm64 macOS image
+# rather than switching to `macos-latest`, which would silently change the OS
+# floor of every published build.
+#
+# Intel Macs are deliberately out of scope: MLX 0.32+ publishes no macOS x86_64
+# wheel, so there is nothing to build against.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish (e.g. v9.0.0). Must already exist."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out ${{ github.event.inputs.tag || github.ref_name }}
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Confirm the runner is Apple Silicon
+        run: |
+          set -euo pipefail
+          echo "uname -m : $(uname -m)"
+          echo "macOS    : $(sw_vers -productVersion)"
+          [[ "$(uname -m)" == "arm64" ]] || {
+            echo "::error::runner is not arm64; the MLX Metal backend cannot be built here"
+            exit 1
+          }
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Create the build environment
+        run: |
+          set -euo pipefail
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[tray,build]"
+          .venv/bin/python -c "import mlx.core as mx; print('mlx ok:', mx.default_device())"
+
+      # The release is gated on the architecture linter and the unit suite. Both
+      # run without loading a model, so this costs seconds, not minutes — and it
+      # means a tag can never ship a bundle that fails its own invariants.
+      - name: Architecture linter
+        run: .venv/bin/python tools/lint_invariants.py
+
+      - name: Unit tests
+        run: .venv/bin/python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Freeze NeuroQwen.app and pack the dmg
+        env:
+          MAKE_DMG: "1"
+        run: packaging/build_macos.sh
+
+      - name: Name and checksum the artifacts
+        id: artifacts
+        run: |
+          set -euo pipefail
+          RAW="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${RAW#v}"
+          DMG="dist/NeuroQwen-${VERSION}-macos-arm64.dmg"
+          mv dist/NeuroQwen.dmg "$DMG"
+
+          # A zip of the .app as well, for anyone who would rather not mount a dmg.
+          ZIP="dist/NeuroQwen-${VERSION}-macos-arm64-app.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/NeuroQwen.app "$ZIP"
+
+          ( cd dist && shasum -a 256 \
+              "NeuroQwen-${VERSION}-macos-arm64.dmg" \
+              "NeuroQwen-${VERSION}-macos-arm64-app.zip" \
+              > SHA256SUMS.txt )
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dmg=${DMG}"         >> "$GITHUB_OUTPUT"
+          echo "zip=${ZIP}"         >> "$GITHUB_OUTPUT"
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: NeuroQwen Memory ${{ github.event.inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            ${{ steps.artifacts.outputs.dmg }}
+            ${{ steps.artifacts.outputs.zip }}
+            dist/SHA256SUMS.txt
+          body: |
+            ## NeuroQwen Memory ${{ github.event.inputs.tag || github.ref_name }}
+
+            A fully local personal memory client. No cloud, no API keys, no telemetry,
+            no vector database — memories are written into the model's own attention
+            layers as persistent fast weights, and recall is a single forward pass.
+
+            ### Download
+
+            | file | for |
+            |---|---|
+            | `NeuroQwen-${{ steps.artifacts.outputs.version }}-macos-arm64.dmg` | normal install |
+            | `NeuroQwen-${{ steps.artifacts.outputs.version }}-macos-arm64-app.zip` | the `.app` on its own |
+            | `SHA256SUMS.txt` | checksums |
+
+            **macOS 14.0+ on Apple Silicon only.** Intel Macs are not supported —
+            MLX 0.32+ publishes no macOS `x86_64` wheel.
+
+            ### Install
+
+            Drag `NeuroQwen.app` to `/Applications`, then clear the quarantine flag:
+
+            ```bash
+            xattr -cr /Applications/NeuroQwen.app
+            ```
+
+            This build is **ad-hoc signed but not notarised** — there is no Apple
+            Developer certificate behind this project, so Gatekeeper blocks it on
+            first launch until that flag is cleared.
+
+            NeuroQwen is a menu-bar app (no Dock icon). It opens the studio at
+            <http://127.0.0.1:8765> and waits for you to choose a model.
+
+            ### Model weights are not included
+
+            Nothing is downloaded for you and nothing is bundled. On first launch,
+            point the model manager at any local MLX model directory you already
+            have. Known-good: Qwen3.5 / Qwen3.8 (dense & MoE), Gemma 4 (dense & MoE),
+            Qwen3, Qwen2, Gemma 3. GGUF is rejected on purpose.
+
+            ### Upgrading
+
+            The memory format is not frozen yet and migrations are not guaranteed.
+            **Back up `~/Library/Application Support/NeuroQwen/brain_state_v9/`
+            before installing a new version.**

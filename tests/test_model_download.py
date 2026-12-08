@@ -381,7 +381,7 @@ class ExistingModelProtectionTests(_Fixture):
                 repo_id="fake-org/fake-mlx-4bit", channel=self.channel,
                 dest_root=str(self.root), name="Already-Mine-4bit",
             )
-        self.assertIn("已存在同名模型", str(ctx.exception))
+        self.assertRegex(str(ctx.exception), "已存在同名模型|already has a model named")
         self.assertEqual((guarded / "model.safetensors").read_bytes(), b"MINE")
         self.assertEqual(self.manager.active_count(), 0)
 
@@ -394,7 +394,7 @@ class ExistingModelProtectionTests(_Fixture):
                 repo_id="fake-org/fake-mlx-4bit", channel=self.channel,
                 dest_root=str(self.root), name="Half-Thing",
             )
-        self.assertIn("非空", str(ctx.exception))
+        self.assertRegex(str(ctx.exception), "非空|not empty")
 
     def test_two_jobs_cannot_target_the_same_directory(self) -> None:
         self.manager.start(

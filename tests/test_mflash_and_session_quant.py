@@ -382,6 +382,92 @@ class EngineMFlashAndQuantSessionTests(unittest.TestCase):
         self.assertFalse(bool(mx.any(mx.isnan(out)).item()))
         self.assertEqual(qc.offset, 6)
 
+    def test_splash_block_verify_gdn_int8_and_vocab_subset(self) -> None:
+        from neuroqwen.layers import PersistentGatedDeltaNet
+        from neuroqwen.surgery import BioBrainEngine
+
+        # 1) L=16 zero-copy / zero-dequant block verification with fused logsumexp
+        q_model = _tiny_qwen3_hd128(n_layers=2)
+        attn: PersistentStandardAttention = q_model.model.layers[0].self_attn
+        mx.random.seed(77)
+        k_mem = mx.random.normal((1, 2, 64, 128)).astype(mx.bfloat16)
+        v_mem = mx.random.normal((1, 2, 64, 128)).astype(mx.bfloat16)
+        attn.set_persistent(k_mem, v_mem, body_slots=64)
+        self.assertEqual(attn.VERIFY_BLOCK_LIMIT, 16)
+        qc = QuantizedKVCache(group_size=64, bits=8)
+        x16 = mx.random.normal((1, 16, 256)).astype(mx.bfloat16)
+        out16 = attn(x16, mask=None, cache=qc)
+        mx.eval(out16)
+        self.assertEqual(out16.shape, (1, 16, 256))
+        self.assertFalse(bool(mx.any(mx.isnan(out16)).item()))
+
+        # Also verify Branch 0 (full-precision bfloat16 working pool) for L=16 block verify
+        attn.set_persistent_full_precision(k_mem, v_mem, body_slots=64)
+        qc_fp = QuantizedKVCache(group_size=64, bits=8)
+        out16_fp = attn(x16, mask=None, cache=qc_fp)
+        mx.eval(out16_fp)
+        self.assertEqual(out16_fp.shape, (1, 16, 256))
+        self.assertFalse(bool(mx.any(mx.isnan(out16_fp)).item()))
+
+        # 2) PersistentGatedDeltaNet INT8 body_state residency & recurrent snapshot/restore
+        gdn = PersistentGatedDeltaNet(types.SimpleNamespace(), layer_idx=0)
+        conv_s = mx.random.normal((1, 3, 256)).astype(mx.bfloat16)
+        fast_s = mx.random.normal((1, 4, 64, 64)).astype(mx.float32)
+        gdn.set_body_checkpoint(conv_s, fast_s)
+        self.assertTrue(gdn.has_body_checkpoint)
+        self.assertIsNotNone(getattr(gdn, "_body_state_q", None))
+        restored_s = gdn.body_state
+        self.assertEqual(restored_s.dtype, mx.float32)
+        self.assertEqual(restored_s.shape, (1, 4, 64, 64))
+
+        arr_cache = ArraysCache(size=2)
+        arr_cache[0] = conv_s
+        arr_cache[1] = fast_s
+        snap = PersistentGatedDeltaNet.snapshot_recurrent(arr_cache)
+        arr_cache[1] = mx.zeros_like(fast_s)
+        PersistentGatedDeltaNet.restore_recurrent(arr_cache, snap)
+        np.testing.assert_allclose(np.asarray(arr_cache[1]), np.asarray(fast_s), atol=1e-5)
+
+        # 3) Splash kQwenDraftVocabulary subset mapping & LookupIndex draft proposer
+        meta = (BioBrainEngine.QWEN_DRAFT_VOCAB_HEAD, 248320 - BioBrainEngine.QWEN_DRAFT_VOCAB_TAIL, 248320)
+        self.assertEqual(BioBrainEngine.map_subset_token_id(100, meta), 100)
+        self.assertEqual(
+            BioBrainEngine.map_subset_token_id(BioBrainEngine.QWEN_DRAFT_VOCAB_HEAD + 5, meta),
+            248000 + 5,
+        )
+        hist = [10, 20, 30, 41, 42, 43, 44, 99, 10, 20, 30]
+        draft_prop = BioBrainEngine.propose_lookup_draft_tokens(hist, max_draft=4, min_ngram=3)
+        self.assertEqual(draft_prop, [41, 42, 43, 44])
+
+        # 4) Lossless 1-pass verify_speculative_block matches step-by-step greedy AR bit-for-bit
+        brain = object.__new__(BioBrainEngine)
+        brain.model = q_model
+        brain.model_family = "standard_fa"
+        c_ar = make_prompt_cache(q_model)
+        c_sp = make_prompt_cache(q_model)
+        pref = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+        l_ar0 = q_model(pref, cache=c_ar)
+        l_sp0 = q_model(pref, cache=c_sp)
+        tok0 = int(mx.argmax(l_ar0[:, -1, :], axis=-1).item())
+        self.assertEqual(tok0, int(mx.argmax(l_sp0[:, -1, :], axis=-1).item()))
+
+        ar_toks = []
+        cur_t = tok0
+        for _ in range(3):
+            lg = q_model(mx.array([[cur_t]], dtype=mx.int32), cache=c_ar)
+            cur_t = int(mx.argmax(lg[:, -1, :], axis=-1).item())
+            ar_toks.append(cur_t)
+
+        wrong_tok = (ar_toks[1] + 7) % 100
+        emitted, n_acc = brain.verify_speculative_block(
+            anchor_token=tok0,
+            draft_tokens=[ar_toks[0], ar_toks[1], wrong_tok],
+            cache=c_sp,
+        )
+        self.assertEqual(n_acc, 2)
+        self.assertEqual(emitted, ar_toks[:3])
+        self.assertEqual(c_sp[0].offset, 4 + 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

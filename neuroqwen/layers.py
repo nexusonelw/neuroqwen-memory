@@ -385,6 +385,8 @@ class PersistentGatedDeltaNet(nn.Module):
 
     QUANT_GROUP_SIZE = 64
     QUANT_BITS = 4
+    STATE_QUANT_BITS = 8
+    STATE_QUANT_GROUP_SIZE = 64
 
     def __init__(self, base_gdn: nn.Module, layer_idx: int):
         super().__init__()
@@ -397,10 +399,55 @@ class PersistentGatedDeltaNet(nn.Module):
         self.persistent_state: Optional[mx.array] = None  # (1, 32, 128, 128) float32
 
         # Pre-footer body checkpoint for O(1) incremental memory append
+        # Stored in 8-bit quantized form in VRAM when last dim is divisible by 64 (~72% VRAM saved)
         self.body_conv: Optional[mx.array] = None
-        self.body_state: Optional[mx.array] = None
+        object.__setattr__(self, "_body_state_f32", None)
+        object.__setattr__(self, "_body_state_q", None)
         self.stream_capture_hidden: bool = False
         object.__setattr__(self, "_stream_h_chunks", [])
+
+    @property
+    def body_state(self) -> Optional[mx.array]:
+        q_tup: Optional[QuantTuple] = getattr(self, "_body_state_q", None)
+        if q_tup is not None:
+            return mx.contiguous(
+                mx.dequantize(
+                    *q_tup,
+                    group_size=self.STATE_QUANT_GROUP_SIZE,
+                    bits=self.STATE_QUANT_BITS,
+                ).astype(mx.float32)
+            )
+        return getattr(self, "_body_state_f32", None)
+
+    @body_state.setter
+    def body_state(self, val: Optional[mx.array]) -> None:
+        self._set_body_state(val)
+
+    @body_state.deleter
+    def body_state(self) -> None:
+        object.__setattr__(self, "_body_state_f32", None)
+        object.__setattr__(self, "_body_state_q", None)
+
+    def _set_body_state(self, val: Optional[mx.array]) -> None:
+        if val is None:
+            object.__setattr__(self, "_body_state_f32", None)
+            object.__setattr__(self, "_body_state_q", None)
+            return
+        if int(val.shape[-1]) % self.STATE_QUANT_GROUP_SIZE == 0:
+            bf = mx.contiguous(val.astype(mx.bfloat16))
+            q_tup = tuple(
+                mx.contiguous(x)
+                for x in mx.quantize(
+                    bf,
+                    group_size=self.STATE_QUANT_GROUP_SIZE,
+                    bits=self.STATE_QUANT_BITS,
+                )
+            )
+            object.__setattr__(self, "_body_state_q", q_tup)
+            object.__setattr__(self, "_body_state_f32", None)
+        else:
+            object.__setattr__(self, "_body_state_f32", mx.contiguous(val.astype(mx.float32)))
+            object.__setattr__(self, "_body_state_q", None)
 
     def _record_stream_hidden(self, h_in: mx.array) -> None:
         buf: List[mx.array] = getattr(self, "_stream_h_chunks", [])
@@ -422,7 +469,11 @@ class PersistentGatedDeltaNet(nn.Module):
 
     @property
     def has_body_checkpoint(self) -> bool:
-        return self.body_state is not None and self.body_conv is not None
+        has_bs = (
+            getattr(self, "_body_state_q", None) is not None
+            or getattr(self, "_body_state_f32", None) is not None
+        )
+        return has_bs and self.body_conv is not None
 
     @property
     def synaptic_nbytes(self) -> int:
@@ -435,12 +486,34 @@ class PersistentGatedDeltaNet(nn.Module):
         self.persistent_conv = None
         self.persistent_state = None
         self.body_conv = None
-        self.body_state = None
+        self._set_body_state(None)
 
     def set_body_checkpoint(self, conv_state: mx.array, fast_weight_s: mx.array) -> None:
         self.body_conv = mx.contiguous(conv_state.astype(mx.bfloat16))
-        self.body_state = mx.contiguous(fast_weight_s.astype(mx.float32))
-        mx.eval(self.body_conv, self.body_state)
+        self._set_body_state(fast_weight_s)
+        q_tup = getattr(self, "_body_state_q", None)
+        if q_tup is not None:
+            mx.eval(self.body_conv, *q_tup)
+        elif getattr(self, "_body_state_f32", None) is not None:
+            mx.eval(self.body_conv, getattr(self, "_body_state_f32"))
+
+    @staticmethod
+    def snapshot_recurrent(cache_slot: Any) -> Optional[Tuple[mx.array, mx.array]]:
+        """Capture a row-contiguous snapshot of `(conv_state, recurrent_state)` before speculative verify."""
+        if cache_slot is None or cache_slot[0] is None or cache_slot[1] is None:
+            return None
+        c_snap = mx.contiguous(cache_slot[0])
+        s_snap = mx.contiguous(cache_slot[1])
+        mx.eval(c_snap, s_snap)
+        return (c_snap, s_snap)
+
+    @staticmethod
+    def restore_recurrent(cache_slot: Any, snapshot: Optional[Tuple[mx.array, mx.array]]) -> None:
+        """Restore `(conv_state, recurrent_state)` after rejecting unaccepted draft tokens."""
+        if cache_slot is None or snapshot is None:
+            return
+        cache_slot[0] = mx.contiguous(snapshot[0])
+        cache_slot[1] = mx.contiguous(snapshot[1])
 
     def set_persistent(self, conv_state: mx.array, fast_weight_s: mx.array) -> None:
         self.persistent_conv = mx.contiguous(conv_state.astype(mx.bfloat16))
@@ -481,6 +554,7 @@ class PersistentSynapticAttention(nn.Module):
     QUANT_GROUP_SIZE = 64
     QUANT_BITS = 4
     QUERY_CHUNK_SIZE = 64
+    VERIFY_BLOCK_LIMIT = 16
 
     def __init__(self, base_attn: nn.Module, layer_idx: int):
         super().__init__()
@@ -775,15 +849,12 @@ class PersistentSynapticAttention(nn.Module):
             group_size=k_gsz,
             bits=k_bits,
         ).astype(mx.float32)
-        m1 = mx.max(s1, axis=-1, keepdims=True)
-        e1 = mx.exp(s1 - m1)
-        l1 = mx.sum(e1, axis=-1, keepdims=True)
-        lse1 = m1 + mx.log(l1)
+        lse1 = mx.logsumexp(s1, axis=-1, keepdims=True)
         M_cur = int(s1.shape[-1])
         if M_cur > 4096 and self.persistent_qv is not None:
             # Hardware-friendly exact LSE + Top-1024 Sparse Value Gather:
             # Avoids unaccelerated `transpose=False` quantized_matmul over 50k-100k slots!
-            p1_f32 = e1 / l1
+            p1_f32 = mx.exp(s1 - lse1)
             slot_imp = mx.max(p1_f32, axis=(0, 1, 2, 3))
             top_idx = mx.argpartition(-slot_imp, kth=1023)[:1024]
             qv_sub = tuple(mx.take(x, top_idx, axis=2) for x in self.persistent_qv)
@@ -796,7 +867,7 @@ class PersistentSynapticAttention(nn.Module):
             p_sub = p_sub / mx.maximum(mx.sum(p_sub, axis=-1, keepdims=True), 1e-8)
             o1 = p_sub @ mx.expand_dims(v_sub, axis=2)
         else:
-            p1 = (e1 / l1).astype(q_chunk.dtype)
+            p1 = mx.exp(s1 - lse1).astype(q_chunk.dtype)
             o1 = mx.quantized_matmul(
                 p1,
                 *qv_exp,
@@ -821,11 +892,8 @@ class PersistentSynapticAttention(nn.Module):
             k_idx = mx.arange(S_len)[None, :]
             s2 = mx.where(q_idx >= k_idx, s2, -1e9)
 
-        m2 = mx.max(s2, axis=-1, keepdims=True)
-        e2 = mx.exp(s2 - m2)
-        l2 = mx.sum(e2, axis=-1, keepdims=True)
-        lse2 = m2 + mx.log(l2)
-        p2 = e2 / l2
+        lse2 = mx.logsumexp(s2, axis=-1, keepdims=True)
+        p2 = mx.exp(s2 - lse2)
         o2 = p2 @ vs_exp.astype(mx.float32)
 
         # Online Softmax Exact Combine (with optional learned attention sinks e.g. OpenAI gpt-oss)
@@ -1118,9 +1186,9 @@ class PersistentSynapticAttention(nn.Module):
             kd = self.persistent_full_k.astype(queries.dtype)
             vd = self.persistent_full_v.astype(queries.dtype)
             L_q = int(queries.shape[2])
-            if L_q <= 4 and k_sess is not None and v_sess is not None:
-                # Zero-Copy Two-Part Online Softmax: NEVER `mx.concatenate` 10k+ persistent
-                # bfloat16 slots on every single generated token!
+            if L_q <= self.VERIFY_BLOCK_LIMIT and k_sess is not None and v_sess is not None:
+                # Zero-Copy Two-Part Online Softmax for 1-token decode AND L<=16 DFlash block
+                # verification: NEVER `mx.concatenate` 10k+ persistent bfloat16 slots!
                 B, n_q, _, D = queries.shape
                 n_kv = self.num_key_value_heads
                 rep = n_q // n_kv
@@ -1132,12 +1200,9 @@ class PersistentSynapticAttention(nn.Module):
                 fb_vec = getattr(self, "_focus_bias_vec", None)
                 if fb_vec is not None and int(fb_vec.shape[-1]) == int(s1.shape[-1]):
                     s1 = s1 + fb_vec
-                m1 = mx.max(s1, axis=-1, keepdims=True)
-                e1 = mx.exp(s1 - m1)
-                l1 = mx.sum(e1, axis=-1, keepdims=True)
-                lse1 = m1 + mx.log(l1)
+                lse1 = mx.logsumexp(s1, axis=-1, keepdims=True)
                 o1 = (
-                    (e1 / l1).astype(queries.dtype) @ mx.expand_dims(vd, axis=2)
+                    mx.exp(s1 - lse1).astype(queries.dtype) @ mx.expand_dims(vd, axis=2)
                 ).astype(mx.float32)
 
                 ks_e = mx.expand_dims(k_sess, axis=2)
@@ -1149,11 +1214,8 @@ class PersistentSynapticAttention(nn.Module):
                     q_idx = mx.arange(q_start, q_start + L_q)[:, None]
                     k_idx = mx.arange(S_len)[None, :]
                     s2 = mx.where(q_idx >= k_idx, s2, -1e9)
-                m2 = mx.max(s2, axis=-1, keepdims=True)
-                e2 = mx.exp(s2 - m2)
-                l2 = mx.sum(e2, axis=-1, keepdims=True)
-                lse2 = m2 + mx.log(l2)
-                o2 = ((e2 / l2).astype(queries.dtype) @ vs_e).astype(mx.float32)
+                lse2 = mx.logsumexp(s2, axis=-1, keepdims=True)
+                o2 = (mx.exp(s2 - lse2).astype(queries.dtype) @ vs_e).astype(mx.float32)
 
                 lse_tot = mx.logaddexp(lse1, lse2)
                 out_f32 = mx.exp(lse1 - lse_tot) * o1 + mx.exp(lse2 - lse_tot) * o2
@@ -1181,9 +1243,9 @@ class PersistentSynapticAttention(nn.Module):
         assert self.persistent_qk is not None and self.persistent_qv is not None
         L = queries.shape[2]
 
-        # Fast path for token-by-token generation (L <= 4):
-        # Direct 4-bit quantized_matmul (zero dequantization, ~3 MB transient memory!)
-        if L <= 4:
+        # Fast path for token-by-token generation AND L<=16 DFlash block verification:
+        # Direct 4-bit quantized_matmul (zero dequantization, aligns with Metal 16-row SIMD tile!)
+        if L <= self.VERIFY_BLOCK_LIMIT:
             qk_exp = tuple(mx.expand_dims(x, axis=2) for x in self.persistent_qk)  # type: ignore[assignment]
             qv_exp = tuple(mx.expand_dims(x, axis=2) for x in self.persistent_qv)  # type: ignore[assignment]
             ks_exp = mx.expand_dims(k_sess, axis=2) if k_sess is not None else None

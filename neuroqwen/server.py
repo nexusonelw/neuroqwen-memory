@@ -37,8 +37,20 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import runtime_paths
-from .engram_v9 import CrossModelIncompatibilityError, SubconsciousEngramEngine
+from .engram_v9 import (
+    COMPILE_POLICIES,
+    INDEX_MODE_SHORT_LABELS,
+    INDEX_MODES,
+    INDEX_MODES_EXPERIMENTAL,
+    INDEX_MODES_STABLE,
+    KV_BITS_OPTIONS,
+    SLOT_BUDGET_MAX,
+    SLOT_BUDGET_MIN,
+    CrossModelIncompatibilityError,
+    SubconsciousEngramEngine,
+)
 from .mcp_hub import (
+    ASYNC_POLL_TOOL,
     MCP_TOOLS,
     TOOL_ACTION_MAP,
     McpClientInjector,
@@ -48,8 +60,6 @@ from .memory_hub import (
     CoreRouterManager,
     MemoryRequestScheduler,
     RouteDecision,
-    _infer_action_heuristic,
-    _match_catalog_lobes,
     export_memory_bundle,
     get_storage_stats,
     import_memory_bundle,
@@ -89,6 +99,23 @@ from .project_fs import (
 )
 from .salience import SalienceDecision
 from .surgery import BioBrainEngine, ContextLengthExceededError
+from .ui_i18n import UI_DATA_EN, UI_TEXT_EN, L, set_ui_language
+from .verification import (
+    DEFAULT_VERIFY_PAGE_SIZE,
+    MAX_VERIFY_PAGE_SIZE,
+    UNCONFIRMED_TAG,
+    VERIFY_MANUAL,
+    VERIFY_PENDING_STATUSES,
+    VERIFY_UNCONFIRMED,
+    apply_verification_decision,
+    build_agent_verification_prompt,
+    count_pending,
+    list_pending_memories,
+    lobe_project_name,
+    normalize_project_name,
+    project_key,
+    resolve_category,
+)
 
 
 class ChatStreamingResponse(StreamingResponse):
@@ -174,6 +201,7 @@ class CreateLobeRequest(BaseModel):
     kv_bits: Optional[int] = Field(None, ge=1, le=4)
     lobe_type: Optional[str] = Field("global", pattern="^(global|normal|router)$")
     description: Optional[str] = Field("", max_length=500)
+    project_name: Optional[str] = Field(None, max_length=60)
 
 
 class LobeSettingsRequest(BaseModel):
@@ -184,6 +212,8 @@ class LobeSettingsRequest(BaseModel):
     kv_bits: Optional[int] = Field(None, ge=1, le=4)
     lobe_type: Optional[str] = Field(None, pattern="^(global|normal|router)$")
     description: Optional[str] = Field(None, max_length=500)
+    # Project memory name; '' clears it, None leaves it unchanged.
+    project_name: Optional[str] = Field(None, max_length=60)
 
 
 class UpdateSynapseRequest(BaseModel):
@@ -196,6 +226,9 @@ class RouterChatRequest(BaseModel):
     thinking_level: Optional[str] = Field(None, pattern="^(off|low|medium|high|xhigh)$")
     thinking_budget: Optional[int] = Field(None, ge=256, le=32768)
     max_tokens: Optional[int] = Field(None, ge=128, le=32768)
+    routing_mode: Optional[str] = Field(None, pattern="^(kv|scan)$")
+    scan_thinking_level: Optional[str] = Field(None, pattern="^(off|low|medium|high)$")
+    scan_batch_size: Optional[int] = Field(None, ge=1, le=3)
 
 
 class UnloadLobeRequest(BaseModel):
@@ -215,6 +248,26 @@ class HubSettingsRequest(BaseModel):
     max_concurrency: Optional[int] = Field(None, ge=1, le=8)
     idle_unload_seconds: Optional[int] = Field(None, ge=0, le=86400)
     router_storage_note: Optional[str] = Field(None, max_length=300)
+    experimental_index_modes: Optional[bool] = None
+    memory_verification_enabled: Optional[bool] = None
+    ui_language: Optional[str] = Field(None, pattern="^(en|zh)$")
+    router_mode: Optional[str] = Field(None, pattern="^(kv|scan)$")
+    router_scan_thinking_level: Optional[str] = Field(None, pattern="^(off|low|medium|high)$")
+    router_scan_batch_size: Optional[int] = Field(None, ge=1, le=3)
+    # Default storage format for categories the global router creates by itself.
+    router_default_index_mode: Optional[str] = Field(None, pattern=f"^({'|'.join(INDEX_MODES)})$")
+    router_default_slot_budget: Optional[int] = Field(None, ge=SLOT_BUDGET_MIN, le=SLOT_BUDGET_MAX)
+    router_default_compile_policy: Optional[str] = Field(None, pattern=f"^({'|'.join(COMPILE_POLICIES)})$")
+    router_default_kv_bits: Optional[int] = Field(
+        None, ge=min(KV_BITS_OPTIONS), le=max(KV_BITS_OPTIONS)
+    )
+
+
+class VerifyDecisionRequest(BaseModel):
+    category_id: str = Field(..., min_length=1)
+    memory_id: int
+    decision: str = Field(..., pattern="^(confirm|skip|delete)$")
+    content: Optional[str] = None
 
 
 class ImportMemoryBundleRequest(BaseModel):
@@ -332,8 +385,68 @@ class LobeProjectSyncRequest(BaseModel):
     auto_compile: bool = True
 
 
+_STUDIO_I18N_JSON = json.dumps(UI_TEXT_EN, ensure_ascii=False).replace("</", "<\\/")
+# Longest phrases first so a short phrase never splits a longer one.
+_STUDIO_I18N_DATA_JSON = json.dumps(
+    sorted(UI_DATA_EN.items(), key=lambda kv: -len(kv[0])), ensure_ascii=False
+).replace("</", "<\\/")
+
+
+def render_studio_html(ui_language: str = "en") -> str:
+    """The studio page with the English text table and the chosen interface language injected."""
+    lang = "zh" if ui_language == "zh" else "en"
+    return (
+        STUDIO_HTML.replace("/*__NQ_I18N_EN__*/{}", _STUDIO_I18N_JSON, 1)
+        .replace("/*__NQ_I18N_DATA__*/[]", _STUDIO_I18N_DATA_JSON, 1)
+        .replace("'__NQ_UI_LANG__'", f"'{lang}'", 1)
+        .replace('<html lang="en">', f'<html lang="{"zh-CN" if lang == "zh" else "en"}">', 1)
+    )
+
+
+def _guard_experimental_index_mode(
+    index_mode: Optional[str],
+    scheduler: MemoryRequestScheduler,
+    *,
+    current_mode: Optional[str] = None,
+    enabled: Optional[bool] = None,
+) -> None:
+    """
+    Reject `key_2bit` / `hybrid_h_k2` unless the user turned the experimental
+    index architectures on in Settings.
+
+    `current_mode` is the memory category's existing mode: re-saving a category
+    that already sits on an experimental mode (imported, or compiled while the
+    switch was on) is not a request for a new experimental category, so it is
+    allowed through and keeps working.
+
+    `enabled` overrides the stored switch, for a request that turns experimental
+    architectures on and picks one in the same save.
+    """
+    if not index_mode or index_mode in INDEX_MODES_STABLE:
+        return
+    if index_mode not in INDEX_MODES_EXPERIMENTAL:
+        return
+    if enabled if enabled is not None else scheduler.experimental_index_modes:
+        return
+    if current_mode is not None and index_mode == current_mode:
+        return
+    label = INDEX_MODE_SHORT_LABELS.get(index_mode, index_mode)
+    stable = "、".join(INDEX_MODE_SHORT_LABELS.get(m, m) for m in INDEX_MODES_STABLE)
+    raise HTTPException(
+        400,
+        L(
+            f"索引架构「{label}」属于实验性模式，当前未启用。"
+            f"请先在「⚙️ 设置 → 🧪 实验性功能」中开启「实验性索引架构模式」，"
+            f"或改用默认模式（{stable}）。",
+            f"Index architecture “{label}” is experimental and not enabled. "
+            f"Turn on “Experimental index architecture modes” under ⚙️ Settings → 🧪 Experimental features, "
+            f"or use a default mode ({stable.replace('、', ', ')}).",
+        ),
+    )
+
+
 STUDIO_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -410,6 +523,29 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   .rail-item:hover { background: var(--soft); color: var(--ink); }
   .rail-item.active { background: var(--blue-soft); border-color: var(--blue-line); color: var(--blue); }
   .rail-item .ico { font-size: 15px; }
+  .rail-item .rail-caret { margin-left: auto; font-size: 11px; color: var(--ink-3); transition: transform .15s; }
+  .rail-item .rail-badge { margin-left: auto; }
+  .rail-item .rail-badge + .rail-caret { margin-left: 4px; }
+  .rail-item.parent-active { color: var(--blue); }
+  .rail-group.collapsed .rail-caret { transform: rotate(-90deg); }
+  .rail-sub { display: flex; flex-direction: column; gap: 3px; padding-left: 16px; margin-top: 3px; }
+  .rail-group.collapsed .rail-sub { display: none; }
+  .rail-item.sub { padding: 7px 10px; font-size: 12.5px; font-weight: 600; }
+  .verify-item {
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 13px; background: var(--card);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .verify-item-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); }
+  .verify-item-text {
+    font-size: 12.5px; color: var(--ink); white-space: pre-wrap; word-break: break-word;
+    background: var(--soft); border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px;
+  }
+  .verify-prompt {
+    width: 100%; min-height: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.5; color: var(--ink-2);
+  }
+  .verify-flow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; color: var(--ink-2); }
+  .verify-flow .step { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; background: var(--soft); }
 
   .rail-sessions { flex: 1; min-height: 0; display: none; flex-direction: column; border-top: 1px solid var(--line); padding: 10px 10px 4px; }
   .rail-sessions.show { display: flex; }
@@ -873,6 +1009,19 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     padding: 8px 18px; background: var(--violet-soft); border-bottom: 1px solid var(--violet-line);
     font-size: 12px; color: var(--ink);
   }
+  .router-mode-switch {
+    display: inline-flex; align-items: center; padding: 2px; border-radius: 8px;
+    background: var(--soft); border: 1px solid var(--line-2); gap: 2px;
+  }
+  .router-mode-btn {
+    border: none; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 600;
+    padding: 4px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+    transition: background .15s ease, color .15s ease;
+  }
+  .router-mode-btn:hover { color: var(--ink); background: var(--card); }
+  .router-mode-btn.active {
+    background: var(--violet); color: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  }
   .router-route-badge {
     display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
     font-size: 12px; font-weight: 600; color: var(--violet); background: var(--violet-soft);
@@ -963,6 +1112,21 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       <button id="navMcpBtn" class="rail-item" type="button" onclick="switchView('mcp')">
         <span class="ico">🔌</span><span>对外 MCP 管理</span>
       </button>
+      <div id="navVerifyGroup" class="rail-group collapsed">
+        <button id="navVerifyBtn" class="rail-item" type="button" onclick="toggleVerifyMenu()" title="记忆校验：AI Agent 校验 + 人工校验（需在系统设置中开启）">
+          <span class="ico">🛡️</span><span>记忆校验</span>
+          <span id="navVerifyBadge" class="tag amber rail-badge" style="display:none;">0</span>
+          <span class="rail-caret">▾</span>
+        </button>
+        <div class="rail-sub">
+          <button id="navVerifyAgentBtn" class="rail-item sub" type="button" onclick="switchView('verify_agent')">
+            <span class="ico">🤖</span><span>AI Agent 校验</span>
+          </button>
+          <button id="navVerifyManualBtn" class="rail-item sub" type="button" onclick="switchView('verify_manual')">
+            <span class="ico">👤</span><span>人工校验</span>
+          </button>
+        </div>
+      </div>
       <button id="navSettingsBtn" class="rail-item" type="button" onclick="switchView('settings')">
         <span class="ico">⚙️</span><span>系统设置</span>
       </button>
@@ -1082,6 +1246,11 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           <span id="routerModelChip" class="tag blue" style="cursor:pointer;" onclick="switchView('settings')" title="点击前往系统设置修改全局记忆路由默认模型">🤖 默认路由模型: 跟随当前</span>
         </div>
         <div class="row">
+          <div class="router-mode-switch" role="group" aria-label="记忆路由模式切换">
+            <button id="routerModeKvBtn" class="router-mode-btn active" type="button" onclick="setRouterMode('kv')" title="默认方案：通过 3-bit KV 核心路由记忆一步匹配分类">🧭 默认路由</button>
+            <button id="routerModeScanBtn" class="router-mode-btn" type="button" onclick="setRouterMode('scan')" title="并行方案：按批次并发加载分类区块并逐个提问「是/不是」，命中分类加入待加载列表后再执行总操作">🔄 循环路由</button>
+          </div>
+          <button id="routerScanSettingsBtn" class="secondary sm" type="button" style="display:none;" onclick="openRouterScanSettingsModal()" title="配置循环路由的探测思考模式与并发加载分类区块数量">⚙️ 循环设置</button>
           <button class="primary sm" type="button" onclick="promptCreateLobe('global')" title="快速创建新的全隐藏层全局记忆分类并自动同步到核心路由">➕ 新建全局分类</button>
           <button class="secondary sm" type="button" onclick="syncCoreRouterCatalog()" title="立即同步所有全局记忆分类标题与简介至 3-bit KV 核心路由">🔄 同步路由目录</button>
           <button class="secondary sm" type="button" onclick="unloadIdleRouterLobes()" title="立即卸载长时间未查询的记忆分类，释放内存">💤 卸载空闲分类</button>
@@ -1090,7 +1259,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div id="routerStatusBar" class="router-status-bar">
-        <span style="font-weight:700;color:var(--violet);">🧭 核心路由记忆 (3-bit 全量 KV)</span>
+        <span id="routerStatusModeLabel" style="font-weight:700;color:var(--violet);">🧭 核心路由记忆 (3-bit 全量 KV)</span>
         <span id="routerStatusSummary" style="color:var(--ink-2);">正在检测核心路由状态…</span>
         <div id="routerLoadedPills" class="row" style="margin-left:auto;"></div>
       </div>
@@ -1236,7 +1405,9 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             <h2>🔌 对外核心记忆路由 MCP 服务中心<span class="hint" id="mcpEndpointLabel" style="font-weight:400;font-family:ui-monospace,monospace;"></span></h2>
             <div class="row">
               <span class="tag blue" id="mcpLiveStateTag">排队 0 · 执行中 0</span>
+              <span class="tag amber" id="mcpAsyncStateTag">异步任务 0 · 待取回 0</span>
               <button class="secondary sm" type="button" onclick="refreshMcpStatus()">🔄 立即刷新</button>
+              <button class="secondary sm" type="button" onclick="clearMcpTasks()">🧹 清除已完成结果</button>
             </div>
           </div>
           <div class="card-body">
@@ -1253,8 +1424,11 @@ STUDIO_HTML = r"""<!DOCTYPE html>
               <span class="hint">默认并发为 <b>1</b>（按到达时间 FIFO 排队）；并发 <b>&gt; 1</b> 时，针对<b>同一个记忆分类</b>的并发请求仍会自动排队串行保护，防止数据竞态。</span>
             </div>
             <div style="margin-top:10px;font-size:12px;color:var(--ink-2);">
-              已对外暴露 5 个单参数自然语言 MCP 工具：
-              <code>memory_query(request)</code> · <code>memory_add(request)</code> · <code>memory_update(request)</code> · <code>memory_delete(request)</code> · <code>memory_route(request)</code>
+              已对外暴露 5 个自然语言 MCP 工具（可选 <code>project</code> 参数指定项目记忆）：
+              <code>memory_query(request, project?)</code> · <code>memory_add(request, project?)</code> · <code>memory_update(request, project?)</code> · <code>memory_delete(request, project?)</code> · <code>memory_route(request, project?)</code>
+              <br />以及 2 个记忆校验工具：<code>memory_verify_list(category_id?, page_size?, cursor?)</code> · <code>memory_verify_update(category_id, memory_id, decision, content?, evidence?)</code>
+              <br />以及 1 个异步结果获取工具：<code>memory_result(task_id, wait_seconds?)</code>
+              <br />上述 5 个记忆工具为异步受理：调用后立即返回任务编号 task_id，请求在本地队列中按到达顺序串行执行；客户端随后调用 memory_result 等待结果，任务完成即刻返回，未完成可带同一编号反复调用，因此客户端工具调用超时也不会丢失结果。已完成的结果保留 60 分钟，超时未取回会自动清除，避免内存无限增长。
             </div>
           </div>
         </div>
@@ -1284,9 +1458,128 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- ================= Memory Verification · AI Agent view ================= -->
+    <section id="verifyAgentView" class="view">
+      <div class="mem-scroll">
+        <div id="verifyDisabledBannerAgent" class="banner-warn" style="display:none;">
+          <div class="banner-title">🛡️ 记忆校验尚未开启</div>
+          <div style="font-size:12.5px;color:var(--amber);margin-top:6px;line-height:1.7;">
+            记忆校验默认关闭。开启后，本地小模型自动写入或更新的记忆都会带上「<b class="verify-tag-label">〔⚠未确认〕</b>」标识，等待 AI Agent 与人工两层校验。
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button class="primary sm" type="button" onclick="saveVerificationSetting(true)">✅ 立即开启记忆校验</button>
+            <button class="secondary sm" type="button" onclick="switchView('settings')">⚙️ 前往系统设置</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>🤖 AI Agent 校验<span class="hint" style="font-weight:400;">第一层 · 由外部 AI Agent 通过 MCP 逐条核对未确认记忆</span></h2>
+            <div class="row">
+              <span id="verifyAgentStateTag" class="tag blue">加载中…</span>
+              <button class="secondary sm" type="button" onclick="refreshVerifyAgentView()">🔄 刷新</button>
+            </div>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px;">
+            <div class="settings-grid">
+              <div class="stat-tile"><div class="stat-tile-k">待 AI Agent 校验（未确认）</div><div class="stat-tile-v" id="verifyCntUnconfirmed">-</div></div>
+              <div class="stat-tile"><div class="stat-tile-k">AI 已跳过 · 待人工校验</div><div class="stat-tile-v" id="verifyCntManual">-</div></div>
+            </div>
+            <div class="verify-flow">
+              <span class="step">① memory_verify_list 分页获取（默认 5 条）</span><span>→</span>
+              <span class="step">② 逐条核对依据</span><span>→</span>
+              <span class="step">③ memory_verify_update：有依据 confirm / 无依据 skip</span><span>→</span>
+              <span class="step">④ 带 next_cursor 取下一页</span><span>→</span>
+              <span class="step">⑤ 跳过的记忆进入「人工校验」</span>
+            </div>
+            <div class="row" style="gap:10px;flex-wrap:wrap;">
+              <label for="verifyAgentCategory" style="font-size:12.5px;font-weight:600;white-space:nowrap;">校验范围</label>
+              <select id="verifyAgentCategory" style="flex:1;min-width:240px;" onchange="onVerifyAgentScopeChange()"></select>
+              <label for="verifyAgentPageSize" style="font-size:12.5px;font-weight:600;white-space:nowrap;">每页条数</label>
+              <input id="verifyAgentPageSize" type="number" min="1" max="50" value="5" style="width:70px;padding:5px 8px;font-size:12.5px;" onchange="loadVerifyAgentPrompt()" />
+              <button class="primary sm" type="button" onclick="copyVerifyAgentPrompt()">📋 复制 AI Agent 校验提示词</button>
+            </div>
+            <div class="hint">
+              默认不带分类：AI Agent 获取所有分类中的未确认记忆；选择某个分类或项目后，复制出的提示词会固定该分类 ID，只校验该分类下的记忆。
+              把提示词粘贴给已接入 <code>neuroqwen-memory</code> MCP 的 Agent（Codex / Claude Code / 反重力）即可，提示词已写明
+              <code>memory_verify_list</code> 与 <code>memory_verify_update</code> 两个方法的参数、配合方式与运行规则。
+            </div>
+            <textarea id="verifyAgentPrompt" class="verify-prompt" readonly></textarea>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>⏳ 等待 AI Agent 校验的记忆<span class="hint" id="verifyAgentListLabel" style="font-weight:400;"></span></h2>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:9px;">
+            <div id="verifyAgentList" style="display:flex;flex-direction:column;gap:9px;"></div>
+            <div class="row"><button id="verifyAgentMoreBtn" class="secondary sm" type="button" style="display:none;" onclick="loadVerifyAgentList(false)">⬇️ 加载更多</button></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= Memory Verification · Manual view ================= -->
+    <section id="verifyManualView" class="view">
+      <div class="mem-scroll">
+        <div id="verifyDisabledBannerManual" class="banner-warn" style="display:none;">
+          <div class="banner-title">🛡️ 记忆校验尚未开启</div>
+          <div style="font-size:12.5px;color:var(--amber);margin-top:6px;line-height:1.7;">
+            未开启时不会产生新的未确认记忆；已存在的未确认记忆仍可在这里人工处理。
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button class="primary sm" type="button" onclick="saveVerificationSetting(true)">✅ 立即开启记忆校验</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>👤 人工校验<span class="hint" style="font-weight:400;">第二层 · AI Agent 找不到确认依据而跳过的记忆，由你做最终确认</span></h2>
+            <div class="row">
+              <span id="verifyManualCountTag" class="tag amber">-</span>
+              <button class="secondary sm" type="button" onclick="loadVerifyManualList(true)">🔄 刷新</button>
+            </div>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="row" style="gap:10px;flex-wrap:wrap;">
+              <label for="verifyManualCategory" style="font-size:12.5px;font-weight:600;white-space:nowrap;">记忆分类</label>
+              <select id="verifyManualCategory" style="flex:1;min-width:220px;" onchange="loadVerifyManualList(true)"></select>
+              <label for="verifyManualStatus" style="font-size:12.5px;font-weight:600;white-space:nowrap;">状态</label>
+              <select id="verifyManualStatus" style="min-width:190px;" onchange="loadVerifyManualList(true)">
+                <option value="manual" selected>🙋 待人工校验（AI 已跳过）</option>
+                <option value="unconfirmed">🤖 待 AI Agent 校验</option>
+                <option value="all">📋 全部未确认</option>
+              </select>
+            </div>
+            <div class="hint">可直接修改正文后点「✅ 确认」，保存为已确认并移除未确认标识；内容错误且无法修正时点「🗑️ 删除」。</div>
+            <div id="verifyManualList" style="display:flex;flex-direction:column;gap:9px;"></div>
+            <div class="row"><button id="verifyManualMoreBtn" class="secondary sm" type="button" style="display:none;" onclick="loadVerifyManualList(false)">⬇️ 加载更多</button></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ================= System Settings view ================= -->
     <section id="settingsView" class="view">
       <div class="mem-scroll">
+        <!-- 0. Interface language -->
+        <div class="card">
+          <div class="card-head">
+            <h2>🌐 界面语言 · Language</h2>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px;">
+            <div class="row" style="gap:10px;">
+              <label for="settingsUiLanguage" style="font-size:12.5px;font-weight:600;color:var(--ink);white-space:nowrap;">界面语言</label>
+              <select id="settingsUiLanguage" style="min-width:200px;">
+                <option value="en">English</option>
+                <option value="zh">中文</option>
+              </select>
+              <button class="primary sm" type="button" onclick="saveUiLanguage()">💾 保存并切换语言</button>
+            </div>
+            <div class="hint">默认英文。切换后页面会自动刷新；记忆内容与模型回答本身不会被翻译。</div>
+          </div>
+        </div>
+
         <!-- 1. Router Default Model Settings -->
         <div class="card">
           <div class="card-head">
@@ -1348,7 +1641,102 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 3. Data Export & Import -->
+        <!-- 2a. Default storage format for categories the router creates itself -->
+        <div class="card">
+          <div class="card-head">
+            <h2>🧬 全局记忆路由新建分类的默认存储格式</h2>
+            <span id="settingsRouterFmtBadge" class="tag blue">加载中…</span>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px;">
+            <div class="hint">
+              全局记忆路由主动创建新的记忆分类时（「🧭 全局记忆路由」对话中的新建分类、主动新增归档、对话内事实留存、跨分类迁移到新分类，以及对外 MCP 首次按项目名建类），默认采用这里设置的索引架构与 K/V 保留策略。此设置只决定之后新建分类的存储格式，不会迁移或改写任何已有分类。
+            </div>
+            <div>
+              <div class="field-label">默认索引架构模式</div>
+              <select id="settingsRouterIndexMode" onchange="syncIndexModeUI('settingsRouterIndexMode','settingsRouterKvWrap','settingsRouterModeHint')" style="width:100%;"></select>
+              <div id="settingsRouterModeHint" class="hint" style="margin-top:5px;"></div>
+            </div>
+            <div id="settingsRouterKvWrap" style="display:none;">
+              <div class="field-label">K/V 保留策略、槽位预算与量化位宽</div>
+              <div class="lobe-policy-fields row">
+                <span style="font-size:12px;color:var(--ink-2);white-space:nowrap;">🎚 槽位预算</span>
+                <input id="settingsRouterSlotBudget" type="number" min="2048" step="1024" value="57344" style="width:110px;padding:5px 8px;font-size:12px;" />
+                <select id="settingsRouterCompilePolicy" onchange="syncPolicyBudgetUI('settingsRouterCompilePolicy','settingsRouterSlotBudget')" style="flex:1;min-width:180px;padding:5px 8px;font-size:12px;">
+                  <option value="uncapped">♾️ 不设上限（100% 全量保留 · 0 跳过）</option>
+                  <option value="auto_prune">✂️ 自动裁剪到预算</option>
+                  <option value="full_rebuild">🔁 每次导入后全量重编译</option>
+                </select>
+              </div>
+              <div class="lobe-policy-fields row" style="margin-top:6px;">
+                <span style="font-size:12px;color:var(--ink-2);white-space:nowrap;">🗜 KV 量化</span>
+                <select id="settingsRouterKvBits" style="flex:1;min-width:200px;padding:5px 8px;font-size:12px;">
+                  <option value="3" selected>3-bit（推荐 · 省约 30% 磁盘/显存 · 直读精度与 4-bit 一致）</option>
+                  <option value="2">2-bit（极省空间 · 省约 56% 磁盘/43% 显存 · 全局 KV + 原文 BF16 聚焦）</option>
+                  <option value="1">1-bit（极限压缩 · 省约 63% 磁盘/56% 显存 · 全局 1-bit 索引 + 原文 BF16 聚焦）</option>
+                  <option value="4">4-bit（经典高精度 · 原版体积）</option>
+                </select>
+              </div>
+              <div class="hint" style="margin-top:5px;">不设上限：100% 连续保留所有原始 Token，不跳过任何片段、不裁剪。自动裁剪/全量重编译：按槽位预算控制上限。KV 量化位宽越低，磁盘和显存越小。</div>
+            </div>
+            <div class="row">
+              <button class="primary sm" type="button" onclick="saveRouterStorageFormat()">💾 保存默认存储格式</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2b. Memory Verification -->
+        <div class="card">
+          <div class="card-head">
+            <h2>🛡️ 记忆校验</h2>
+            <span id="settingsVerifyBadge" class="tag blue">未开启</span>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px;">
+            <label class="row" style="font-size:12.5px;color:var(--ink);cursor:pointer;align-items:flex-start;">
+              <input id="settingsMemoryVerification" type="checkbox" style="width:15px;height:15px;margin:2px 0 0 0;flex:0 0 auto;" />
+              <span style="flex:1;min-width:0;">
+                <b>开启记忆校验</b>（默认关闭）<br />
+                <span class="hint">
+                  开启后，本地小模型自动写入或更新的记忆（全局记忆路由、对外 MCP、AI 聊天主动记忆）都会被标记为未确认，并在正文末尾带上
+                  「〔⚠未确认〕」标识；外部 Agent 读取到这类记忆时会同时收到未确认标识。之后按两层校验：
+                  先由外部 AI Agent 通过 <code>memory_verify_list</code> / <code>memory_verify_update</code> 核对确认，
+                  AI 找不到依据而跳过的记忆再进入「记忆校验 → 人工校验」。
+                </span>
+              </span>
+            </label>
+            <div class="row">
+              <button class="primary sm" type="button" onclick="saveVerificationSetting()">💾 保存记忆校验设置</button>
+              <button class="secondary sm" type="button" onclick="switchView('verify_agent')">🛡️ 打开记忆校验</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Experimental Features -->
+        <div class="card">
+          <div class="card-head">
+            <h2>🧪 实验性功能</h2>
+            <span id="settingsExpBadge" class="tag blue">全部关闭</span>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px;">
+            <div class="hint">
+              以下功能尚未完全验证，默认<b>全部关闭</b>。开启后才会出现在记忆分类区块的选项中，可能在后续版本中变更或移除，请仅在了解风险时使用。
+            </div>
+            <label class="row" style="font-size:12.5px;color:var(--ink);cursor:pointer;align-items:flex-start;">
+              <input id="settingsExperimentalModes" type="checkbox" style="width:15px;height:15px;margin:2px 0 0 0;flex:0 0 auto;" />
+              <span style="flex:1;min-width:0;">
+                <b>实验性索引架构模式</b>（🧬 融合精排 H+K2、🗜 全量 2-bit Key 精排）<br />
+                <span class="hint">
+                  默认仅提供两种正式支持的索引架构：<b>⚡ 全隐藏层白化地图（L24/L28）</b> 与 <b>🎚 全量/预算 K/V 突触场</b>。
+                  开启此项后，创建与编辑记忆分类区块时会额外出现上述两种实验性架构。关闭后，已使用实验性架构的现有区块仍可正常检索并保留其架构，只是不能再为新区块选择。
+                </span>
+              </span>
+            </label>
+            <div class="row">
+              <button class="primary sm" type="button" onclick="saveExperimentalSettings()">💾 保存实验性设置</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Data Export & Import -->
         <div class="card">
           <div class="card-head">
             <h2>📦 数据导入与导出（含全局记忆分类、时间戳分块与路由设置）</h2>
@@ -1555,17 +1943,16 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           </select>
         </div>
         <div>
+          <div class="field-label">项目记忆 · 项目名称（可选，全局唯一不重复；留空即为通用记忆分类）</div>
+          <input id="editLobeProject" style="width:100%;" maxlength="60" placeholder="例如：neuroqwen_v9（外部 Agent 通过 MCP 的 project 参数定位该项目）" />
+        </div>
+        <div>
           <div class="field-label">记忆分类简介描述（约 200 字，供核心路由自动匹配加载）<span id="editLobeDescCount" class="hint" style="margin-left:6px;">0 / 200 字</span></div>
           <textarea id="editLobeDesc" rows="3" maxlength="500" style="width:100%;" oninput="updateDescCounter('editLobeDesc','editLobeDescCount')" placeholder="请简述该记忆分类/项目的核心功能、技术栈与存储范围（建议 200 字左右）…"></textarea>
         </div>
         <div>
           <div class="field-label">索引架构模式</div>
-          <select id="editIndexMode" onchange="syncIndexModeUI('editIndexMode','editKvWrap','editModeHint','editPruneBtn')" style="width:100%;">
-            <option value="hidden_ms">⚡ 全隐藏层白化地图（L24/L28 · 32 词全量窗 · ~2ms · 0 裁剪 · 默认）</option>
-            <option value="hybrid_h_k2">🧬 融合精排：L24/L28 白化粗筛 → 2-bit Key 精排 + 窗口注入（0 裁剪）</option>
-            <option value="key_2bit">🗜 全量 2-bit Key 精排（省去 V · 0 裁剪）</option>
-            <option value="kv_budget">🎚 全量/预算 K/V 突触场（支持 1/2/3/4-bit · 不设上限全保留 / 自动裁剪）</option>
-          </select>
+          <select id="editIndexMode" onchange="syncIndexModeUI('editIndexMode','editKvWrap','editModeHint','editPruneBtn')" style="width:100%;"></select>
           <div id="editModeHint" class="hint" style="margin-top:5px;"></div>
         </div>
         <div id="editKvWrap">
@@ -1602,6 +1989,44 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 3b) Loop/Scan pre-router settings -->
+<div id="routerScanSettingsModal" class="modal-backdrop" onclick="if(event.target===this) closeRouterScanSettingsModal()">
+  <div class="modal-card" style="max-width:520px;">
+    <div class="modal-head">
+      <strong>⚙️ 循环路由前置探测设置</strong>
+      <button class="secondary sm" type="button" onclick="closeRouterScanSettingsModal()">✕ 关闭</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="note-box">
+        🔄 <b>循环遍历探测路由（并行前置方案）</b>：按设定批次并发加载分类区块，卸载上一批旧区块后，逐个向模型提问「当前分类是否可能包含相关记忆（仅回答是/不是）」。所有判定为「是」的分类会加入待加载列表，探测完成后统一执行回答、新增/建类或增删改移等后续操作。
+      </div>
+      <div>
+        <div class="field-label">探测思考模式（单类「是/不是」判定阶段）</div>
+        <select id="scanThinkingLevelSelect" style="width:100%;">
+          <option value="off">⚡ 不思考（直答是/不是，速度最快）</option>
+          <option value="low">💡 低思考（轻量推理后判定）</option>
+          <option value="medium">🧠 中思考（中等推理后判定）</option>
+          <option value="high">🔥 高思考（深度推理后判定）</option>
+        </select>
+        <div class="hint" style="margin-top:5px;">仅控制逐类探测阶段；最终生成回答仍使用聊天框右下角所选的思考强度，并在思考框中实时展示完整过程。</div>
+      </div>
+      <div>
+        <div class="field-label">每批并发加载的分类区块数量</div>
+        <select id="scanBatchSizeSelect" style="width:100%;">
+          <option value="1">1 个分类区块 / 批（最省内存，逐个加载与卸载）</option>
+          <option value="2">2 个分类区块 / 批（每批并发加载 2 个，切批前自动卸载旧区块）</option>
+          <option value="3">3 个分类区块 / 批（每批并发加载 3 个，切批前自动卸载旧区块）</option>
+        </select>
+        <div class="hint" style="margin-top:5px;">加载下一批前会自动卸载上一批已探测的旧记忆区块，避免内存常驻过多区块。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="secondary" type="button" onclick="closeRouterScanSettingsModal()">取消</button>
+        <button id="saveRouterScanSettingsBtn" class="primary" type="button" onclick="saveRouterScanSettings()">💾 保存循环设置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- 4) Create lobe (bound to one base model) -->
 <div id="createLobeModal" class="modal-backdrop" onclick="if(event.target===this) closeCreateLobeModal()">
   <div class="modal-card" style="max-width:540px;">
@@ -1630,17 +2055,16 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           </select>
         </div>
         <div>
+          <div class="field-label">项目记忆 · 项目名称（可选，全局唯一不重复；填写后该分类即为此项目的专属项目记忆）</div>
+          <input id="modalNewLobeProject" style="width:100%;" maxlength="60" placeholder="例如：neuroqwen_v9（留空即为通用记忆分类）" />
+        </div>
+        <div>
           <div class="field-label">4. 记忆分类简介描述（约 200 字，核心路由记忆将据此自动匹配）<span id="modalLobeDescCount" class="hint" style="margin-left:6px;">0 / 200 字</span></div>
           <textarea id="modalNewLobeDesc" rows="3" maxlength="500" style="width:100%;" oninput="updateDescCounter('modalNewLobeDesc','modalLobeDescCount')" placeholder="请填写约 200 字简介：描述该项目/记忆分类负责什么业务、核心模块、技术栈及常见检索关键词…"></textarea>
         </div>
         <div>
           <div class="field-label">5. 选择索引架构模式（默认全隐藏层）</div>
-          <select id="modalIndexMode" onchange="syncIndexModeUI('modalIndexMode','modalKvWrap','modalModeHint')" style="width:100%;">
-            <option value="hidden_ms" selected>⚡ 全隐藏层白化地图（L24/L28 · 32 词全量窗 · ~2ms · 0 裁剪）[默认]</option>
-            <option value="hybrid_h_k2">🧬 融合精排：L24/L28 白化粗筛 → 2-bit Key 精排 + 窗口注入（0 裁剪）</option>
-            <option value="key_2bit">🗜 全量 2-bit Key 精排（省去 V · 0 裁剪）</option>
-            <option value="kv_budget">🎚 全量/预算 K/V 突触场（支持 1/2/3/4-bit · 不设上限全保留 / 自动裁剪）</option>
-          </select>
+          <select id="modalIndexMode" onchange="syncIndexModeUI('modalIndexMode','modalKvWrap','modalModeHint')" style="width:100%;"></select>
           <div id="modalModeHint" class="hint" style="margin-top:5px;"></div>
         </div>
         <div id="modalKvWrap" style="display:none;">
@@ -1814,6 +2238,147 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 
 <script>
 /* =====================================================================
+   0. Interface language (English / 中文). Chinese is the source text;
+      `t()` and the static-markup pass look up English text runs in
+      I18N_EN (built from neuroqwen/ui_i18n.py and injected by the server).
+   ===================================================================== */
+const I18N_EN = /*__NQ_I18N_EN__*/{};
+const I18N_DATA_EN = /*__NQ_I18N_DATA__*/[];
+const UI_LANG = (function () {
+  const injected = '__NQ_UI_LANG__';
+  if (injected === 'zh' || injected === 'en') return injected;
+  try { return localStorage.getItem('neuroqwen_ui_lang') === 'zh' ? 'zh' : 'en'; } catch (e) { return 'en'; }
+})();
+const I18N_HAN = /[㐀-鿿]/;
+const I18N_TOKEN = /<[^<>]*>|^[^<>]*>|<[^<>]*$/g;
+const I18N_ATTR = /((?:title|placeholder|aria-label|alt)=")([^"]*)(")/g;
+const I18N_PUNCT = { '【': '“', '】': '”', '「': '“', '」': '”', '『': '“', '』': '”', '（': '(', '）': ')',
+  '、': ', ', '，': ', ', '：': ': ', '。': '. ', '；': '; ', '！': '! ', '？': '? ' };
+const I18N_PUNCT_RE = /[【】「」『』（）、，：。；！？]/g;
+const I18N_HAS_CJK = /[㐀-鿿【】「」『』（）、，：。；！？]/;
+const I18N_WORD_START = /^[A-Za-z0-9(“]/;
+const I18N_WORD_END = /[A-Za-z0-9:,;.!?)]$/;
+const I18N_CACHE = new Map();
+
+function i18nPunct(text) {
+  return text.replace(I18N_PUNCT_RE, ch => I18N_PUNCT[ch]);
+}
+
+/** Translate one text run; `padL` / `padR` add a space where English needs one next to a tag or a concatenated value. */
+function i18nRun(text, padL, padR) {
+  if (!I18N_HAN.test(text)) return i18nPunct(text);
+  const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(text);
+  const en = I18N_EN[m[2]];
+  if (en === undefined) return text;
+  const lead = m[1] || (padL && I18N_WORD_START.test(en) ? ' ' : '');
+  const trail = m[3] || (padR && I18N_WORD_END.test(en) ? ' ' : '');
+  return lead + i18nPunct(en) + trail;
+}
+
+function i18nTag(tag) {
+  return tag.replace(I18N_ATTR, (all, a, v, b) => {
+    if (!I18N_HAN.test(v)) return all;
+    const en = I18N_EN[v.trim()];
+    return en === undefined ? all : a + en.replace(/"/g, '&quot;') + b;
+  });
+}
+
+/**
+ * Translate one UI string (may contain HTML tags) into the interface language.
+ * `pad`: 1 = a value is concatenated before it, 2 = after it, 3 = both.
+ */
+function t(s, pad) {
+  if (UI_LANG === 'zh' || typeof s !== 'string' || !I18N_HAS_CJK.test(s)) return s;
+  const flags = pad || 0;
+  const key = flags + '|' + s;
+  const hit = I18N_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const toks = [];
+  let pos = 0;
+  let m;
+  I18N_TOKEN.lastIndex = 0;
+  while ((m = I18N_TOKEN.exec(s)) !== null) {
+    toks.push({ run: s.slice(pos, m.index) });
+    toks.push({ tag: m[0] });
+    pos = m.index + m[0].length;
+  }
+  toks.push({ run: s.slice(pos) });
+  let out = '';
+  toks.forEach((tk, k) => {
+    if (tk.tag !== undefined) { out += i18nTag(tk.tag); return; }
+    // Space only between siblings: after a closing tag, before an opening tag.
+    const padL = k === 0 ? (flags & 1) !== 0 : toks[k - 1].tag.startsWith('</');
+    const padR = k === toks.length - 1 ? (flags & 2) !== 0 : /^<[^/]/.test(toks[k + 1].tag);
+    out += i18nRun(tk.run, padL, padR);
+  });
+  I18N_CACHE.set(key, out);
+  return out;
+}
+
+/** Translate fixed server-provided catalog text (model families, notes, channels) phrase by phrase. */
+function tData(s) {
+  if (UI_LANG === 'zh' || typeof s !== 'string' || !I18N_HAN.test(s)) return s;
+  let out = s;
+  I18N_DATA_EN.forEach(([zh, en]) => { if (out.indexOf(zh) >= 0) out = out.split(zh).join(en); });
+  return i18nPunct(out);
+}
+
+/** Translate the static markup (text nodes + title/placeholder attributes) in place. */
+function translateStaticDom(root) {
+  if (UI_LANG === 'zh' || !root || typeof document.createTreeWalker !== 'function') return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const p = n.parentNode;
+      if (!p || p.nodeName === 'SCRIPT' || p.nodeName === 'STYLE') return NodeFilter.FILTER_REJECT;
+      return I18N_HAS_CJK.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(n => {
+    const raw = n.nodeValue;
+    if (!I18N_HAN.test(raw)) { n.nodeValue = i18nPunct(raw); return; }
+    const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(raw);
+    const en = I18N_EN[m[2].replace(/\s+/g, ' ')];
+    if (en === undefined) return;
+    const lead = m[1] || (n.previousSibling && I18N_WORD_START.test(en) ? ' ' : '');
+    const trail = m[3] || (n.nextSibling && I18N_WORD_END.test(en) ? ' ' : '');
+    n.nodeValue = lead + i18nPunct(en) + trail;
+  });
+  root.querySelectorAll('[title],[placeholder],[aria-label],[alt]').forEach(el => {
+    ['title', 'placeholder', 'aria-label', 'alt'].forEach(a => {
+      const v = el.getAttribute(a);
+      if (v && I18N_HAN.test(v)) {
+        const en = I18N_EN[v.replace(/\s+/g, ' ').trim()];
+        if (en !== undefined) el.setAttribute(a, en);
+      }
+    });
+  });
+}
+
+if (typeof document !== 'undefined' && document.documentElement) {
+  document.documentElement.lang = UI_LANG === 'zh' ? 'zh-CN' : 'en';
+  translateStaticDom(document.documentElement);
+}
+try { localStorage.setItem('neuroqwen_ui_lang', UI_LANG); } catch (e) {}
+
+async function saveUiLanguage() {
+  const sel = byId('settingsUiLanguage');
+  const lang = sel && sel.value === 'zh' ? 'zh' : 'en';
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ui_language: lang }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    try { localStorage.setItem('neuroqwen_ui_lang', lang); } catch (e) {}
+    if (lang !== UI_LANG) location.reload();
+  } catch (err) {
+    showToast(t('保存界面语言失败:', 2) + ' ' + err.message, true);
+  }
+}
+/* =====================================================================
    0. Small shared helpers
    ===================================================================== */
 function escHtml(s) {
@@ -1838,15 +2403,15 @@ function byId(id) {
 
 let toastTimer = null;
 function showToast(msg, isErr = false) {
-  const t = byId('opToast');
-  if (!t) return;
+  const toastEl = byId('opToast');
+  if (!toastEl) return;
   if (!msg) {
-    t.className = 'toast';
-    t.textContent = '';
+    toastEl.className = 'toast';
+    toastEl.textContent = '';
     return;
   }
-  t.className = 'toast show' + (isErr ? ' err' : '');
-  t.textContent = msg;
+  toastEl.className = 'toast show' + (isErr ? ' err' : '');
+  toastEl.textContent = msg;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     const el = byId('opToast');
@@ -1959,12 +2524,12 @@ function mdBlocks(text, fences) {
         rows.push(mdSplitRow(lines[i]));
         i++;
       }
-      let t = '<table class="md-table"><thead><tr>' +
+      let tableHtml = '<table class="md-table"><thead><tr>' +
         head.map(c => '<th>' + mdSpans(c) + '</th>').join('') + '</tr></thead><tbody>';
       for (const r of rows) {
-        t += '<tr>' + r.map(c => '<td>' + mdSpans(c) + '</td>').join('') + '</tr>';
+        tableHtml += '<tr>' + r.map(c => '<td>' + mdSpans(c) + '</td>').join('') + '</tr>';
       }
-      html.push(t + '</tbody></table>');
+      html.push(tableHtml + '</tbody></table>');
       continue;
     }
     if (MD_ITEM_RE.test(line)) {
@@ -2235,7 +2800,7 @@ function makeStreamPainter(el) {
    ===================================================================== */
 const SESSIONS_KEY = 'neuroqwen_chat_sessions_v1';
 const LEGACY_HISTORY_KEY = 'neuroqwen_chat_history';
-const DEFAULT_SESSION_TITLE = '新的会话';
+const DEFAULT_SESSION_TITLE = t('新的会话');
 
 let sessions = [];
 let activeSessionId = null;
@@ -2328,7 +2893,7 @@ function saveSessions() {
       sessions: sessions.slice(0, 80),
     }));
   } catch (err) {
-    showToast('浏览器未能保存会话列表，当前标签页仍可继续对话。', true);
+    showToast(t('浏览器未能保存会话列表，当前标签页仍可继续对话。'), true);
   }
 }
 
@@ -2343,15 +2908,15 @@ function saveChatHistory() {
 
 function relTime(ts) {
   const diff = Date.now() - Number(ts || 0);
-  if (!Number.isFinite(diff) || diff < 0) return '刚刚';
+  if (!Number.isFinite(diff) || diff < 0) return t('刚刚');
   const mins = Math.floor(diff / 60000);
-  if (mins < 1) return '刚刚';
-  if (mins < 60) return mins + ' 分钟前';
+  if (mins < 1) return t('刚刚');
+  if (mins < 60) return mins + t(' 分钟前', 1);
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return hrs + ' 小时前';
+  if (hrs < 24) return hrs + t(' 小时前', 1);
   const days = Math.floor(hrs / 24);
-  if (days < 30) return days + ' 天前';
-  return Math.floor(days / 30) + ' 个月前';
+  if (days < 30) return days + t(' 天前', 1);
+  return Math.floor(days / 30) + t(' 个月前', 1);
 }
 
 function renderSessionList() {
@@ -2365,11 +2930,11 @@ function renderSessionList() {
     row.innerHTML =
       '<div class="session-main" onclick="switchSession(\'' + attrStr(s.id) + '\')">' +
         '<div class="session-name">' + escHtml(s.title || DEFAULT_SESSION_TITLE) + '</div>' +
-        '<div class="session-meta">' + turns + ' 轮 · ' + escHtml(relTime(s.updated)) + '</div>' +
+        '<div class="session-meta">' + turns + t(' 轮 · ', 3) + escHtml(relTime(s.updated)) + '</div>' +
       '</div>' +
       '<div class="session-acts">' +
-        '<button class="icon-btn" type="button" title="重命名此会话" onclick="renameSession(\'' + attrStr(s.id) + '\')">✏️</button>' +
-        '<button class="icon-btn" type="button" title="删除此会话" onclick="deleteSession(\'' + attrStr(s.id) + '\')">🗑️</button>' +
+        t('<button class="icon-btn" type="button" title="重命名此会话" onclick="renameSession(\'', 3) + attrStr(s.id) + '\')">✏️</button>' +
+        t('<button class="icon-btn" type="button" title="删除此会话" onclick="deleteSession(\'', 3) + attrStr(s.id) + '\')">🗑️</button>' +
       '</div>';
     box.appendChild(row);
   }
@@ -2381,7 +2946,7 @@ function syncChatHeader() {
   if (!el) return;
   const s = activeSession();
   const turns = Math.floor(s.messages.length / 2);
-  el.textContent = (s.title || DEFAULT_SESSION_TITLE) + (turns ? '　·　' + turns + ' 轮对话' : '');
+  el.textContent = (s.title || DEFAULT_SESSION_TITLE) + (turns ? '　·　' + turns + t(' 轮对话', 1) : '');
 }
 
 function createSession() {
@@ -2406,7 +2971,7 @@ function createSession() {
   switchView('chat');
   restoreChatTranscript();
   focusChatInput();
-  showToast('✓ 已创建新的会话');
+  showToast(t('✓ 已创建新的会话'));
 }
 
 function switchSession(id) {
@@ -2427,10 +2992,10 @@ function switchSession(id) {
 function renameSession(id) {
   const s = sessions.find(x => x.id === id);
   if (!s) return;
-  const next = prompt('重命名会话：', s.title || DEFAULT_SESSION_TITLE);
+  const next = prompt(t('重命名会话：'), s.title || DEFAULT_SESSION_TITLE);
   if (next === null) return;
   const clean = next.trim();
-  if (!clean) { showToast('会话名称不能为空', true); return; }
+  if (!clean) { showToast(t('会话名称不能为空'), true); return; }
   s.title = clean.slice(0, 40);
   s.title_locked = true;
   saveSessions();
@@ -2440,7 +3005,7 @@ function renameSession(id) {
 function deleteSession(id) {
   const s = sessions.find(x => x.id === id);
   if (!s) return;
-  if (s.messages.length && !confirm('删除会话「' + (s.title || DEFAULT_SESSION_TITLE) + '」？\n\n该会话的对话记录将被移除（已刻入记忆区块的突触不受影响）。')) return;
+  if (s.messages.length && !confirm(t('删除会话「', 2) + (s.title || DEFAULT_SESSION_TITLE) + t('」？\n\n该会话的对话记录将被移除（已刻入记忆区块的突触不受影响）。', 1))) return;
   sessions = sessions.filter(x => x.id !== id);
   if (!sessions.length) sessions.push(blankSession());
   if (activeSessionId === id) {
@@ -2450,7 +3015,7 @@ function deleteSession(id) {
   }
   saveSessions();
   renderSessionList();
-  showToast('🗑️ 已删除该会话');
+  showToast(t('🗑️ 已删除该会话'));
 }
 
 /** Background AI titling: fires once a session has a full turn, and again after
@@ -2510,11 +3075,11 @@ function chatWelcomeNode() {
   el.className = 'msg assistant';
   el.innerHTML =
     '<div class="md-body">' +
-    '<p><b>欢迎使用 NeuroQwen v9 突触记忆工作台。</b></p>' +
+    t('<p><b>欢迎使用 NeuroQwen v9 突触记忆工作台。</b></p>', 3) +
     '<ul class="md-list">' +
-    '<li>在下方 <b>「🔍 查询区块」</b> 中单选或多选记忆区块：同一底座模型下的多个区块会相干合并为一个突触态联合推理。</li>' +
-    '<li><b>「📥 存入」</b> 决定本轮对话主动产生的新记忆写入哪一个区块。</li>' +
-    '<li>左侧 <b>「🗂️ 记忆分类管理」</b> 负责创建区块、导入外部大库、凝练索引与查看／删除记忆明细。</li>' +
+    t('<li>在下方 <b>「🔍 查询区块」</b> 中单选或多选记忆区块：同一底座模型下的多个区块会相干合并为一个突触态联合推理。</li>', 3) +
+    t('<li><b>「📥 存入」</b> 决定本轮对话主动产生的新记忆写入哪一个区块。</li>', 3) +
+    t('<li>左侧 <b>「🗂️ 记忆分类管理」</b> 负责创建区块、导入外部大库、凝练索引与查看／删除记忆明细。</li>', 3) +
     '</ul></div>';
   return el;
 }
@@ -2541,7 +3106,7 @@ function restoreChatTranscript() {
       const details = document.createElement('details');
       details.className = 'thought-box';
       const summary = document.createElement('summary');
-      summary.textContent = '💭 内部思考过程';
+      summary.textContent = t('💭 内部思考过程');
       const thought = document.createElement('div');
       thought.className = 'thought-body';
       thought.textContent = message.reasoning_content;
@@ -2566,11 +3131,13 @@ function focusChatInput() {
    4. View switching
    ===================================================================== */
 const VIEW_META = {
-  memory: { title: '记忆分类管理', sub: '全局项目独立数据库 · 索引与带时间戳记忆分块管理' },
-  router: { title: '全局记忆路由', sub: '3-bit 全量 KV 核心路由 · 事实陈述自动归档与多分类实时检索' },
-  chat: { title: 'AI 聊天', sub: '多会话 · 手动选区突触记忆唤醒与实时注入' },
-  mcp: { title: '对外 MCP 管理', sub: 'Codex / Claude Code / 反重力 一键注入 · 实时调用监控与并发排队' },
-  settings: { title: '系统设置', sub: '全局记忆路由默认模型 · 存储数据统计 · 记忆数据导入与导出' },
+  memory: { title: t('记忆分类管理'), sub: t('全局项目独立数据库 · 索引与带时间戳记忆分块管理') },
+  router: { title: t('全局记忆路由'), sub: t('3-bit 全量 KV 核心路由 · 事实陈述自动归档与多分类实时检索') },
+  chat: { title: t('AI 聊天'), sub: t('多会话 · 手动选区突触记忆唤醒与实时注入') },
+  mcp: { title: t('对外 MCP 管理'), sub: t('Codex / Claude Code / 反重力 一键注入 · 实时调用监控与并发排队') },
+  verify_agent: { title: t('记忆校验 · AI Agent 校验'), sub: t('第一层校验 · 外部 AI Agent 通过 MCP 分页获取并逐条确认未确认记忆') },
+  verify_manual: { title: t('记忆校验 · 人工校验'), sub: t('第二层校验 · AI Agent 跳过的记忆由你最终确认、修正或删除') },
+  settings: { title: t('系统设置'), sub: t('全局记忆路由默认模型 · 存储数据统计 · 记忆数据导入与导出') },
 };
 let lobeTypeFilter = 'global';
 let mcpPollTimer = null;
@@ -2583,6 +3150,8 @@ function switchView(view) {
     ['router', 'routerView', 'view chat-view'],
     ['chat', 'chatView', 'view chat-view'],
     ['mcp', 'mcpView', 'view'],
+    ['verify_agent', 'verifyAgentView', 'view'],
+    ['verify_manual', 'verifyManualView', 'view'],
     ['settings', 'settingsView', 'view'],
   ];
   for (const [k, id, base] of views) {
@@ -2600,13 +3169,25 @@ function switchView(view) {
     const el = byId(id);
     if (el) el.className = 'rail-item' + (currentView === k ? ' active' : '');
   }
+  const inVerify = currentView === 'verify_agent' || currentView === 'verify_manual';
+  const vSubs = [['verify_agent', 'navVerifyAgentBtn'], ['verify_manual', 'navVerifyManualBtn']];
+  for (const [k, id] of vSubs) {
+    const el = byId(id);
+    if (el) el.className = 'rail-item sub' + (currentView === k ? ' active' : '');
+  }
+  const vParent = byId('navVerifyBtn');
+  if (vParent) vParent.className = 'rail-item' + (inVerify ? ' parent-active' : '');
+  if (inVerify) {
+    const grp = byId('navVerifyGroup');
+    if (grp) grp.className = 'rail-group';
+  }
   const pane = byId('sessionPane');
   if (pane) pane.className = 'rail-sessions' + (currentView === 'chat' ? ' show' : '');
   const rPane = byId('routerSessionPane');
   if (rPane) rPane.className = 'rail-sessions' + (currentView === 'router' ? ' show' : '');
   const meta = VIEW_META[currentView];
-  const t = byId('viewTitle');
-  if (t) t.textContent = meta.title;
+  const titleEl = byId('viewTitle');
+  if (titleEl) titleEl.textContent = meta.title;
   const sub = byId('viewSubtitle');
   if (sub) sub.textContent = meta.sub;
   if (currentView === 'chat') updateScrollNavBar();
@@ -2618,6 +3199,8 @@ function switchView(view) {
   if (currentView === 'settings') {
     refreshSettingsView();
   }
+  if (currentView === 'verify_agent') refreshVerifyAgentView();
+  if (currentView === 'verify_manual') refreshVerifyManualView();
   if (mcpPollTimer) {
     clearInterval(mcpPollTimer);
     mcpPollTimer = null;
@@ -2635,7 +3218,7 @@ function switchView(view) {
 function updateDescCounter(inputId, countId) {
   const el = byId(inputId);
   const cnt = byId(countId);
-  if (el && cnt) cnt.textContent = (el.value || '').trim().length + ' / 200 字';
+  if (el && cnt) cnt.textContent = (el.value || '').trim().length + t(' / 200 字', 1);
 }
 
 function setLobeTypeFilter(lt) {
@@ -2693,11 +3276,11 @@ function onChangeChatFeatureToggle(key, enabled) {
   saveChatFeatureToggles();
   renderChatFeatureToggles();
   const names = {
-    recall_memory: 'recall_memory 主动检索',
-    prompt_injection: '提示注入',
-    live_listen: '边答边注实时监听',
+    recall_memory: t('recall_memory 主动检索'),
+    prompt_injection: t('提示注入'),
+    live_listen: t('边答边注实时监听'),
   };
-  showToast((enabled ? '✓ 已开启' : '⚪ 已关闭') + '「' + (names[key] || key) + '」');
+  showToast((enabled ? t('✓ 已开启') : t('⚪ 已关闭')) + t('「', 3) + (names[key] || key) + t('」', 1));
 }
 
 function setAllChatFeatureToggles(enabled) {
@@ -2707,8 +3290,8 @@ function setAllChatFeatureToggles(enabled) {
   saveChatFeatureToggles();
   renderChatFeatureToggles();
   showToast(enabled
-    ? '✓ 已开启全部推理增强（recall_memory + 提示注入 + 边答边注实时监听）'
-    : '⚪ 已关闭全部三项推理增强');
+    ? t('✓ 已开启全部推理增强（recall_memory + 提示注入 + 边答边注实时监听）')
+    : t('⚪ 已关闭全部三项推理增强'));
 }
 
 const DEFAULT_THINK_BUDGETS = { off: 0, low: 640, medium: 1400, high: 2400 };
@@ -2735,11 +3318,11 @@ function renderTopGenSettingsBadge() {
   const defMap = (cachedState && cachedState.generation_settings
     && cachedState.generation_settings.default_thinking_budgets) || DEFAULT_THINK_BUDGETS;
   const thinkTxt = lvl === 'off'
-    ? '思 关'
+    ? t('思 关')
     : (genSettings.thinking_budget
-      ? '思 ' + genSettings.thinking_budget
-      : '思 自动(' + (defMap[lvl] === undefined ? 1400 : defMap[lvl]) + ')');
-  badge.textContent = thinkTxt + ' · 答 ' + genSettings.max_tokens;
+      ? t('思 ', 2) + genSettings.thinking_budget
+      : t('思 自动(', 2) + (defMap[lvl] === undefined ? 1400 : defMap[lvl]) + ')');
+  badge.textContent = thinkTxt + t(' · 答 ', 3) + genSettings.max_tokens;
 }
 
 function openGenSettingsModal() {
@@ -2862,8 +3445,8 @@ async function saveGenSettingsModal() {
     // Keep the local setting even if the server rejected it.
   }
   closeGenSettingsModal();
-  const tbDesc = genSettings.thinking_budget ? genSettings.thinking_budget + ' Tokens' : '跟随思考等级默认';
-  showToast('✓ 已生效：思考预算 ' + tbDesc + ' · 回答最大输出 ' + genSettings.max_tokens + ' Tokens');
+  const tbDesc = genSettings.thinking_budget ? genSettings.thinking_budget + ' Tokens' : t('跟随思考等级默认');
+  showToast(t('✓ 已生效：思考预算 ', 2) + tbDesc + t(' · 回答最大输出 ', 3) + genSettings.max_tokens + ' Tokens');
 }
 
 function shortModelTag(name) {
@@ -2965,10 +3548,10 @@ async function clearV9WorkingPool() {
   try {
     const res = await fetch('/api/v9/clear_working_pool', { method: 'POST' });
     const out = await res.json();
-    showToast('🔥 已释放动态工作记忆池（' + out.evicted_working_blocks + ' 个活跃块），当前显存 ' + out.active_metal_gb + 'G');
+    showToast(t('🔥 已释放动态工作记忆池（', 2) + out.evicted_working_blocks + t(' 个活跃块），当前显存 ', 3) + out.active_metal_gb + 'G');
     await refreshStatus();
   } catch (err) {
-    showToast('释放失败: ' + err.message, true);
+    showToast(t('释放失败: ', 2) + err.message, true);
   }
 }
 
@@ -2982,18 +3565,18 @@ async function toggleShortTermResidency(enabled) {
     const out = await res.json();
     const recList = (out.active_recent_keys || []).join(', ');
     if (out.short_term_residency) {
-      showToast('📌 已开启「短期优先驻留」' + (recList ? '（优先驻留: ' + recList + '）' : '（后续新记入的对话记忆将自动优先常驻工作池）'));
+      showToast(t('📌 已开启「短期优先驻留」', 2) + (recList ? t('（优先驻留: ', 2) + recList + t('）', 1) : t('（后续新记入的对话记忆将自动优先常驻工作池）')));
     } else {
-      showToast('⚪ 已关闭「短期优先驻留」（现在 100% 依靠 4-bit 皮层多头注意力注视按需唤醒）');
+      showToast(t('⚪ 已关闭「短期优先驻留」（现在 100% 依靠 4-bit 皮层多头注意力注视按需唤醒）'));
     }
     await refreshStatus();
   } catch (err) {
-    showToast('切换短期优先驻留失败: ' + err.message, true);
+    showToast(t('切换短期优先驻留失败: ', 2) + err.message, true);
   }
 }
 
 async function changeIntuitionMode(mode) {
-  showToast('🧠 正在切换皮层突触感知模式 → ' + mode + '…');
+  showToast(t('🧠 正在切换皮层突触感知模式 → ', 2) + mode + '…');
   try {
     const res = await fetch('/api/v9/intuition/mode', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -3006,20 +3589,20 @@ async function changeIntuitionMode(mode) {
       const actLbs = ((cachedState && cachedState.lobes) || [])
         .filter(x => ((cachedState && cachedState.active_query_lobes) || []).includes(x.lobe_id));
       if (actLbs.length && actLbs[0].num_engrams > 0) {
-        showToast('⚡ 当前区块【' + actLbs[0].name + '】尚未凝练皮层突触场，已自动为您启动流式凝练！');
+        showToast(t('⚡ 当前区块【', 2) + actLbs[0].name + t('】尚未凝练皮层突触场，已自动为您启动流式凝练！', 1));
         startDistill48MB();
         return;
       }
-      showToast('⚠️ 当前所选区块为空，导入记忆后即可生成皮层突触感知场。');
+      showToast(t('⚠️ 当前所选区块为空，导入记忆后即可生成皮层突触感知场。'));
     } else if (!out.mode_fallback_note) {
-      const kbLbl = (out.fa_kv_bits || (cachedState && cachedState.fa_kv_bits) || 4) + '-bit场 ';
+      const kbLbl = (out.fa_kv_bits || (cachedState && cachedState.fa_kv_bits) || 4) + t('-bit场 ', 1);
       const mbStr = out.has_gdn_layers
         ? 'GDN ' + (out.gdn_state_mb || 0) + 'M + ' + kbLbl + (out.fa_field_mb || 0) + 'M'
         : kbLbl + (out.fa_field_mb || 0) + 'M';
-      showToast('✓ 已切换至 ' + (out.effective_intuition_mode || mode) + ' 模式 (' + mbStr + ' · 显存 ' + out.active_metal_gb + 'G)');
+      showToast(t('✓ 已切换至 ', 2) + (out.effective_intuition_mode || mode) + t(' 模式 (', 3) + mbStr + t(' · 显存 ', 3) + out.active_metal_gb + 'G)');
     }
   } catch (err) {
-    showToast('切换突触感知模式失败: ' + err.message, true);
+    showToast(t('切换突触感知模式失败: ', 2) + err.message, true);
   }
 }
 
@@ -3040,7 +3623,7 @@ async function startDistill48MB(targetOverride = null, forceRebuild = false) {
 
   distillBusy = true;
   renderLobeManagement();
-  if (impBtn) { impBtn.disabled = true; impBtn.textContent = '⏳ 正在凝练突触场…'; }
+  if (impBtn) { impBtn.disabled = true; impBtn.textContent = t('⏳ 正在凝练突触场…'); }
   if (stopBtn) stopBtn.style.display = 'inline-block';
   if (wrap) wrap.style.display = 'block';
   if (bar) bar.style.width = '2%';
@@ -3048,16 +3631,16 @@ async function startDistill48MB(targetOverride = null, forceRebuild = false) {
   if (rBar) rBar.style.width = '2%';
   if (rCancel) {
     rCancel.disabled = false;
-    rCancel.textContent = '⏹ 暂停凝练(保留断点)';
+    rCancel.textContent = t('⏹ 暂停凝练(保留断点)');
     rCancel.style.display = 'inline-block';
   }
   const hasGdnInit = !(cachedState && cachedState.has_gdn_layers === false);
   const initMsg = hasGdnInit
-    ? '⚡ 正在启动 Qwen Layer-3 神经漏斗 (GDN 快权重 + 4-bit 突触检索场) 流式凝练…'
-    : '⚡ 正在启动 Gemma 4 Layer-5 纯神经漏斗 (4-bit 全局突触检索场) 流式凝练…';
+    ? t('⚡ 正在启动 Qwen Layer-3 神经漏斗 (GDN 快权重 + 4-bit 突触检索场) 流式凝练…')
+    : t('⚡ 正在启动 Gemma 4 Layer-5 纯神经漏斗 (4-bit 全局突触检索场) 流式凝练…');
   if (txt) txt.textContent = initMsg;
   if (rTxt) rTxt.textContent = initMsg;
-  showToast('⚡ 已开始凝练皮层突触感知场（可随时点击【⏹ 暂停】保留断点）…');
+  showToast(t('⚡ 已开始凝练皮层突触感知场（可随时点击【⏹ 暂停】保留断点）…'));
 
   const setProg = (pct) => {
     if (bar) bar.style.width = pct;
@@ -3088,68 +3671,68 @@ async function startDistill48MB(targetOverride = null, forceRebuild = false) {
         const evt = JSON.parse(blk.slice(6));
         if (evt.stage === 'start') {
           setProg('4%');
-          const incLabel = evt.incremental ? '增量续传(已有 ' + evt.prev_compiled_chunks + ' 块)' : '全量首凝';
+          const incLabel = evt.incremental ? t('增量续传(已有 ', 2) + evt.prev_compiled_chunks + t(' 块)', 1) : t('全量首凝');
           const kbS = (evt.kv_bits || 4) + '-bit';
           const archTag = (evt.index_mode && evt.index_mode !== 'kv_budget')
-            ? (evt.index_mode_label || evt.index_mode) + ' (0裁剪)'
+            ? (evt.index_mode_label || evt.index_mode) + t(' (0裁剪)', 1)
             : (evt.has_gdn
-              ? 'GDN + ' + (evt.kept_fa_layers || '') + '层' + kbS + '突触场'
-              : 'Gemma4 Layer-5漏斗 · ' + (evt.kept_fa_layers || '') + '层' + kbS + '突触场');
-          setMsg('【' + evt.lobe_name + '】' + incLabel + ' · 待吸收 ' + evt.todo_chunks + ' 块 → ' + archTag + '…');
+              ? 'GDN + ' + (evt.kept_fa_layers || '') + t('层', 3) + kbS + t('突触场', 1)
+              : t('Gemma4 Layer-5漏斗 · ', 2) + (evt.kept_fa_layers || '') + t('层', 3) + kbS + t('突触场', 1));
+          setMsg(t('【', 2) + evt.lobe_name + t('】', 3) + incLabel + t(' · 待吸收 ', 3) + evt.todo_chunks + t(' 块 → ', 3) + archTag + '…');
         } else if (evt.stage === 'progress') {
           setProg(evt.pct + '%');
           const slTag = (evt.index_mode && evt.index_mode !== 'kv_budget')
             ? (evt.k2_slots
-              ? ' · ' + (evt.win_count ? evt.win_count + '窗 / ' : '') + evt.k2_slots + ' Key'
-              : (evt.win_count ? ' · ' + evt.win_count + ' 窗' : ''))
-            : (evt.cur_slots ? ' · 槽位 ' + evt.cur_slots : '');
-          setMsg('【' + evt.lobe_name + '】' + evt.done_chunks + '/' + evt.todo_chunks + ' 块 (' + evt.pct + '%) · ⚡ ' + evt.tokens_per_sec + ' tok/s · 剩余~' + evt.eta_s + 's' + slTag + ' · 显存 ' + evt.active_metal_gb + 'G');
+              ? ' · ' + (evt.win_count ? evt.win_count + t('窗 / ', 1) : '') + evt.k2_slots + ' Key'
+              : (evt.win_count ? ' · ' + evt.win_count + t(' 窗', 1) : ''))
+            : (evt.cur_slots ? t(' · 槽位 ', 2) + evt.cur_slots : '');
+          setMsg(t('【', 2) + evt.lobe_name + t('】', 3) + evt.done_chunks + '/' + evt.todo_chunks + t(' 块 (', 3) + evt.pct + '%) · ⚡ ' + evt.tokens_per_sec + t(' tok/s · 剩余~', 3) + evt.eta_s + 's' + slTag + t(' · 显存 ', 3) + evt.active_metal_gb + 'G');
           const vr = byId('stVram');
           if (vr) vr.textContent = evt.active_metal_gb + 'G';
         } else if (evt.stage === 'saving') {
           setProg('99%');
-          setMsg('💾【' + evt.lobe_name + '】GPU 编译完成，正在校准基线/白化并原子写入磁盘…');
+          setMsg(t('💾【', 2) + evt.lobe_name + t('】GPU 编译完成，正在校准基线/白化并原子写入磁盘…', 1));
         } else if (evt.stage === 'pruning') {
-          setMsg('✂️【' + evt.lobe_name + '】槽位 ' + evt.slots_before + ' 超出预算 ' + evt.budget + '，正在自动裁剪…');
+          setMsg(t('✂️【', 2) + evt.lobe_name + t('】槽位 ', 3) + evt.slots_before + t(' 超出预算 ', 3) + evt.budget + t('，正在自动裁剪…', 1));
         } else if (evt.stage === 'done') {
           setProg('100%');
           const kbD = (evt.kv_bits || 4) + '-bit';
           const sizeDesc = (evt.index_mode && evt.index_mode !== 'kv_budget')
             ? (evt.index_mode_label || evt.index_mode) + ' · ' +
-              (evt.win_count ? evt.win_count + '窗(' + (evt.hidden_mb || 0) + 'M)' : '') +
+              (evt.win_count ? evt.win_count + t('窗(', 3) + (evt.hidden_mb || 0) + 'M)' : '') +
               (evt.win_count && evt.k2_slots ? ' + ' : '') +
               (evt.k2_slots ? evt.k2_slots + ' Key(' + (evt.key2_mb || 0) + 'M)' : '') +
-              ' · 磁盘 ' + (evt.file_mb || 0) + 'M'
+              t(' · 磁盘 ', 3) + (evt.file_mb || 0) + 'M'
             : (evt.has_gdn
-              ? 'GDN ' + (evt.gdn_state_mb || 0) + 'M + ' + kbD + '场 ' + (evt.fa_field_mb || 0) + 'M (磁盘 ' + (evt.file_mb || 0) + 'M)'
-              : kbD + '突触场 ' + (evt.fa_field_mb || 0) + 'M (磁盘 ' + (evt.file_mb || 0) + 'M · ' + (evt.total_slots || 0) + '槽)');
+              ? 'GDN ' + (evt.gdn_state_mb || 0) + 'M + ' + kbD + t('场 ', 3) + (evt.fa_field_mb || 0) + t('M (磁盘 ', 3) + (evt.file_mb || 0) + 'M)'
+              : kbD + t('突触场 ', 3) + (evt.fa_field_mb || 0) + t('M (磁盘 ', 3) + (evt.file_mb || 0) + 'M · ' + (evt.total_slots || 0) + t('槽)', 1));
           const m = (evt.already_up_to_date
-            ? '✓【' + evt.lobe_name + '】索引已是最新 (' + evt.compiled_count + ' 块 / ' + evt.compiled_tokens + ' Tokens · ' + sizeDesc + ')'
-            : '✓ 编译完成：共吸收 ' + evt.compiled_count + ' 块 (' + evt.compiled_tokens + ' Tokens) → ' + sizeDesc + ' (' + (evt.total_ms / 1000).toFixed(1) + 's · ⚡' + (evt.tokens_per_sec || 0) + ' tok/s)') + pruneSummary(evt.auto_prune);
+            ? t('✓【', 2) + evt.lobe_name + t('】索引已是最新 (', 3) + evt.compiled_count + t(' 块 / ', 3) + evt.compiled_tokens + ' Tokens · ' + sizeDesc + ')'
+            : t('✓ 编译完成：共吸收 ', 2) + evt.compiled_count + t(' 块 (', 3) + evt.compiled_tokens + ' Tokens) → ' + sizeDesc + ' (' + (evt.total_ms / 1000).toFixed(1) + 's · ⚡' + (evt.tokens_per_sec || 0) + ' tok/s)') + pruneSummary(evt.auto_prune);
           setMsg(m);
-          showToast('✓【' + evt.lobe_name + '】索引已就绪 (' + sizeDesc + ')！');
+          showToast('✓【' + evt.lobe_name + t('】索引已就绪 (', 3) + sizeDesc + t(')！', 1));
         } else if (evt.stage === 'cancelled') {
-          setMsg('⏹ 已暂停并保存断点：已吸收 ' + evt.compiled_count + ' 块 · 磁盘 ' + (evt.file_mb || 0) + 'M（下次点击可继续增量续传）');
-          showToast('⏹ 已安全暂停并保存突触场断点进度');
+          setMsg(t('⏹ 已暂停并保存断点：已吸收 ', 2) + evt.compiled_count + t(' 块 · 磁盘 ', 3) + (evt.file_mb || 0) + t('M（下次点击可继续增量续传）', 1));
+          showToast(t('⏹ 已安全暂停并保存突触场断点进度'));
         }
       }
     }
   } catch (err) {
-    showToast('凝练皮层突触场失败: ' + err.message, true);
+    showToast(t('凝练皮层突触场失败: ', 2) + err.message, true);
   } finally {
     distillBusy = false;
     if (stopBtn) stopBtn.style.display = 'none';
     if (rCancel) rCancel.style.display = 'none';
-    if (impBtn) { impBtn.disabled = false; impBtn.textContent = '⚡ 极速固结'; }
+    if (impBtn) { impBtn.disabled = false; impBtn.textContent = t('⚡ 极速固结'); }
     await refreshStatus();
   }
 }
 
 function pruneSummary(p) {
   if (!p) return '';
-  if (!p.ok) return ' · ✂️ 裁剪未执行 (' + (p.reason || '未知原因') + ')';
+  if (!p.ok) return t(' · ✂️ 裁剪未执行 (', 2) + (p.reason || t('未知原因')) + ')';
   if (!p.pruned) return '';
-  return ' · ✂️ 已裁剪 ' + p.slots_before + ' → ' + p.slots_after + ' 槽 (' + ((p.total_ms || 0) / 1000).toFixed(1) + 's)';
+  return t(' · ✂️ 已裁剪 ', 2) + p.slots_before + ' → ' + p.slots_after + t(' 槽 (', 3) + ((p.total_ms || 0) / 1000).toFixed(1) + 's)';
 }
 
 async function pruneFieldNow(lobeId = null) {
@@ -3159,11 +3742,11 @@ async function pruneFieldNow(lobeId = null) {
   const lb = ((cachedState && cachedState.lobes) || []).find(x => x.lobe_id === lid);
   const budget = lb && lb.slot_budget;
   const cur = (lb && lb.intuition_48mb && lb.intuition_48mb.total_slots) || 0;
-  if (!lid) { showToast('请先选择一个记忆区块', true); return; }
-  if (cur <= budget) { showToast('【' + (lb ? lb.name : lid) + '】当前 ' + cur + ' 槽，未超出预算 ' + budget + '，无需裁剪'); return; }
-  if (!confirm('把【' + (lb ? lb.name : lid) + '】从 ' + cur + ' 槽裁剪到预算 ' + budget + ' 槽？\n不重跑模型，原始记录不受影响；被裁掉的槽位只能通过「🔁 全量重编译」找回。')) return;
+  if (!lid) { showToast(t('请先选择一个记忆区块'), true); return; }
+  if (cur <= budget) { showToast('【' + (lb ? lb.name : lid) + t('】当前 ', 3) + cur + t(' 槽，未超出预算 ', 3) + budget + t('，无需裁剪', 1)); return; }
+  if (!confirm(t('把【', 2) + (lb ? lb.name : lid) + t('】从 ', 3) + cur + t(' 槽裁剪到预算 ', 3) + budget + t(' 槽？\n不重跑模型，原始记录不受影响；被裁掉的槽位只能通过「🔁 全量重编译」找回。', 1))) return;
   if (btn) btn.disabled = true;
-  showToast('✂️ 正在裁剪【' + (lb ? lb.name : lid) + '】…');
+  showToast(t('✂️ 正在裁剪【', 2) + (lb ? lb.name : lid) + t('】…', 1));
   try {
     const res = await fetch('/api/v9/prune_field', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -3171,12 +3754,12 @@ async function pruneFieldNow(lobeId = null) {
     });
     if (!res.ok) throw new Error('HTTP ' + res.status + ': ' + (await res.text()));
     const out = await res.json();
-    if (!out.ok) throw new Error(out.reason || '未知原因');
+    if (!out.ok) throw new Error(out.reason || t('未知原因'));
     showToast(out.pruned
-      ? '✂️【' + out.lobe_name + '】' + out.slots_before + ' → ' + out.slots_after + ' 槽 · 磁盘 ' + out.file_mb + 'M · 耗时 ' + (out.total_ms / 1000).toFixed(1) + 's'
-      : '【' + out.lobe_name + '】无需裁剪 (' + out.reason + ')');
+      ? t('✂️【', 2) + out.lobe_name + t('】', 3) + out.slots_before + ' → ' + out.slots_after + t(' 槽 · 磁盘 ', 3) + out.file_mb + t('M · 耗时 ', 3) + (out.total_ms / 1000).toFixed(1) + 's'
+      : t('【', 2) + out.lobe_name + t('】无需裁剪 (', 3) + out.reason + ')');
   } catch (err) {
-    showToast('裁剪失败: ' + err.message, true);
+    showToast(t('裁剪失败: ', 2) + err.message, true);
   } finally {
     if (btn) btn.disabled = false;
     await refreshStatus();
@@ -3187,17 +3770,17 @@ async function startFullRebuild(lobeId = null) {
   const activeLids = (cachedState && cachedState.active_query_lobes) || [];
   const lid = lobeId || (activeLids.length ? activeLids[0] : ((cachedState && cachedState.default_write_lobe) || null));
   const lb = ((cachedState && cachedState.lobes) || []).find(x => x.lobe_id === lid);
-  if (!lid) { showToast('请先选择一个记忆区块', true); return; }
+  if (!lid) { showToast(t('请先选择一个记忆区块'), true); return; }
   const toks = (lb && (lb.slot_count || (lb.intuition_48mb && lb.intuition_48mb.compiled_tokens))) || 0;
   const imode = (lb && lb.index_mode) || 'kv_budget';
   const modeDesc = (INDEX_MODE_META[imode] && INDEX_MODE_META[imode].short) || imode;
   const estTokS = imode === 'kv_budget' ? 950 : 1800;
   const estMin = toks ? Math.max(1, Math.round(toks / estTokS / 60)) : null;
-  const estTxt = estMin ? '约 ' + estMin + ' 分钟（' + toks + ' Token）' : '耗时取决于总 Token 数';
+  const estTxt = estMin ? t('约 ', 2) + estMin + t(' 分钟（', 3) + toks + t(' Token）', 1) : t('耗时取决于总 Token 数');
   const extraDesc = imode === 'kv_budget'
-    ? '所有原始记录会按槽位预算 ' + (lb && lb.slot_budget !== undefined ? lb.slot_budget : '-') + ' 统一重新压缩'
-    : '将按「' + modeDesc + '」0 裁剪全量重建索引';
-  if (!confirm('全量重编译【' + (lb ? lb.name : lid) + '】？\n' + extraDesc + '，' + estTxt + '。\n期间可点「⏹ 暂停」。')) return;
+    ? t('所有原始记录会按槽位预算 ', 2) + (lb && lb.slot_budget !== undefined ? lb.slot_budget : '-') + t(' 统一重新压缩', 1)
+    : t('将按「', 2) + modeDesc + t('」0 裁剪全量重建索引', 1);
+  if (!confirm(t('全量重编译【', 2) + (lb ? lb.name : lid) + t('】？\n', 3) + extraDesc + t('，', 3) + estTxt + t('。\n期间可点「⏹ 暂停」。', 1))) return;
   await startDistill48MB(lid, true);
 }
 
@@ -3205,44 +3788,80 @@ function renderLastMount(st) {
   const el = byId('lastMountInfo');
   if (!el) return;
   const lm = st.last_live_mount || {};
-  if (!lm.at) { el.textContent = '上次挂载：暂无记录'; return; }
+  if (!lm.at) { el.textContent = t('上次挂载：暂无记录'); return; }
   el.innerHTML = lm.mounted
-    ? '上次挂载：<span style="color:var(--green);">已挂载 ' + lm.total_slots + ' 槽</span>'
-    : '上次挂载：<span style="color:var(--red);">未挂载 (' + lm.total_slots + ' 槽)</span>';
+    ? t('上次挂载：<span style="color:var(--green);">已挂载 ', 2) + lm.total_slots + t(' 槽</span>', 1)
+    : t('上次挂载：<span style="color:var(--red);">未挂载 (', 2) + lm.total_slots + t(' 槽)</span>', 1);
 }
 
 /* =====================================================================
    8. Lobe metadata & settings
    ===================================================================== */
-const POLICY_LABELS = { uncapped: '♾️ 不设上限 (全量 0 跳过)', auto_prune: '✂️ 自动裁剪', full_rebuild: '🔁 导入后全量重编译' };
+const POLICY_LABELS = { uncapped: t('♾️ 不设上限 (全量 0 跳过)'), auto_prune: t('✂️ 自动裁剪'), full_rebuild: t('🔁 导入后全量重编译') };
 function policyLabel(p) { return POLICY_LABELS[p] || p; }
 
+/* Only `hidden_ms` (full hidden-layer map) and `kv_budget` (full K/V synaptic
+   field) are offered by default. The two `exp: true` architectures stay hidden
+   until the user turns on the experimental switch in Settings. */
+const INDEX_MODE_ORDER = ['hidden_ms', 'kv_budget', 'hybrid_h_k2', 'key_2bit'];
 const INDEX_MODE_META = {
   hybrid_h_k2: {
-    short: '🧬 融合精排 (H+K2)',
+    short: t('🧬 融合精排 (H+K2)'),
     cls: 'green',
-    hint: '推荐（选项一）：单遍提取 L24/L28 白化隐藏态 + 全量 2-bit Key（省去 V、0 裁剪）。检索时先 ~2ms 白化粗筛 Top-24，再 ~14ms 局部 2-bit Key 精排 + 窗口级按需全精度注入。',
+    exp: true,
+    opt: t('🧬 融合精排：L24/L28 白化粗筛 → 2-bit Key 精排 + 窗口注入（0 裁剪）'),
+    hint: t('推荐（选项一）：单遍提取 L24/L28 白化隐藏态 + 全量 2-bit Key（省去 V、0 裁剪）。检索时先 ~2ms 白化粗筛 Top-24，再 ~14ms 局部 2-bit Key 精排 + 窗口级按需全精度注入。'),
   },
   hidden_ms: {
-    short: '⚡ 全隐藏层 (L24/L28)',
+    short: t('⚡ 全隐藏层 (L24/L28)'),
     cls: 'blue',
-    hint: '极致轻量 & 极速：提取 L24/L28 全部 32-Token 窗口白化隐藏态（0 裁剪，28.8 万 Token 约 42 MiB），实时监听仅 ~2ms，命中后窗口级全精度注入。',
+    opt: t('⚡ 全隐藏层白化地图（L24/L28 · 32 词全量窗 · ~2ms · 0 裁剪）[默认]'),
+    hint: t('极致轻量 & 极速：提取 L24/L28 全部 32-Token 窗口白化隐藏态（0 裁剪，28.8 万 Token 约 42 MiB），实时监听仅 ~2ms，命中后窗口级全精度注入。'),
   },
   key_2bit: {
-    short: '🗜 2-bit Key 精排',
+    short: t('🗜 2-bit Key 精排'),
     cls: 'violet',
-    hint: '逐 Token 保存无位置 2-bit Key。磁盘使用无损压缩，大小取决于语料和模型。命中后按需回读原文并全精度注入。',
+    exp: true,
+    opt: t('🗜 全量 2-bit Key 精排（省去 V · 0 裁剪）'),
+    hint: t('逐 Token 保存无位置 2-bit Key。磁盘使用无损压缩，大小取决于语料和模型。命中后按需回读原文并全精度注入。'),
   },
   kv_budget: {
-    short: '🎚 K/V 突触场',
+    short: t('🎚 K/V 突触场'),
     cls: 'amber',
-    hint: '保存完整 K+V 突触场。「不设上限」模式 100% 连续保留全部 Token（0 漏斗跳过）；可选 3-bit（省 ~30% 磁盘，直读无损）、2-bit（省 ~56% 磁盘）或 1-bit（省 ~63% 磁盘，全局 1-bit 索引 + 原文 BF16 聚焦）。',
+    opt: t('🎚 全量/预算 K/V 突触场（支持 1/2/3/4-bit · 不设上限全保留 / 自动裁剪）'),
+    hint: t('保存完整 K+V 突触场。「不设上限」模式 100% 连续保留全部 Token（0 漏斗跳过）；可选 3-bit（省 ~30% 磁盘，直读无损）、2-bit（省 ~56% 磁盘）或 1-bit（省 ~63% 磁盘，全局 1-bit 索引 + 原文 BF16 聚焦）。'),
   },
 };
 
 function indexModeBadge(mode) {
   const m = INDEX_MODE_META[mode] || INDEX_MODE_META.kv_budget;
-  return '<span class="tag ' + m.cls + '">' + m.short + '</span>';
+  return '<span class="tag ' + m.cls + '">' + m.short + '</span>' +
+    (m.exp ? t('<span class="tag violet" title="实验性索引架构">🧪 实验</span>') : '');
+}
+
+function experimentalModesOn() {
+  return !!(cachedState && cachedState.experimental_index_modes);
+}
+
+/* Rebuild an index-architecture <select>. Experimental architectures appear only
+   when the Settings switch is on; `current` is always kept selectable so a
+   category already compiled on one stays editable (and is not silently
+   rewritten to another mode on save). */
+function renderIndexModeOptions(selectId, current) {
+  const sel = byId(selectId);
+  if (!sel) return;
+  const expOn = experimentalModesOn();
+  const cur = current || 'hidden_ms';
+  sel.innerHTML = '';
+  INDEX_MODE_ORDER.forEach(mode => {
+    const m = INDEX_MODE_META[mode];
+    if (!m) return;
+    if (m.exp && !expOn && mode !== cur) return;
+    const lockedExp = m.exp && !expOn;
+    const label = (m.opt || m.short) + (m.exp ? (lockedExp ? t(' 🧪 [实验性 · 当前使用中]') : t(' 🧪 [实验性]')) : '');
+    sel.add(new Option(label, mode, false, mode === cur));
+  });
+  if (!sel.value) sel.value = 'hidden_ms';
 }
 
 function syncPolicyBudgetUI(policyId, budgetId) {
@@ -3256,12 +3875,16 @@ function syncPolicyBudgetUI(policyId, budgetId) {
 
 function syncIndexModeUI(selectId, kvWrapId, hintId, pruneBtnId = null) {
   const sel = byId(selectId);
-  const mode = (sel && sel.value) || 'hybrid_h_k2';
+  const mode = (sel && sel.value) || 'hidden_ms';
   const isKv = (mode === 'kv_budget');
   const kvWrap = byId(kvWrapId);
   if (kvWrap) kvWrap.style.display = isKv ? 'block' : 'none';
+  const meta = INDEX_MODE_META[mode] || INDEX_MODE_META.kv_budget;
   const hint = byId(hintId);
-  if (hint) hint.textContent = (INDEX_MODE_META[mode] || INDEX_MODE_META.kv_budget).hint;
+  if (hint) {
+    hint.textContent = (meta.exp ? t('🧪 实验性架构（未完全验证，可能变更或移除）：') : '') + meta.hint;
+    hint.style.color = meta.exp ? 'var(--amber)' : '';
+  }
   if (pruneBtnId) {
     const pBtn = byId(pruneBtnId);
     if (pBtn) pBtn.style.display = isKv ? 'inline-block' : 'none';
@@ -3289,11 +3912,11 @@ function readSlotOpts(budgetId, policyId, modeId = null, kvBitsId = null) {
 async function duplicateLobe(lobeId) {
   const lb = ((cachedState && cachedState.lobes) || []).find(x => x.lobe_id === lobeId);
   if (!lb) return;
-  const name = prompt('复制区块「' + lb.name + '」（原始记录、索引与设置都会复制，约 ' + lb.disk_mb + ' MB）。新区块名称：', lb.name + ' 副本');
+  const name = prompt(t('复制区块「', 2) + lb.name + t('」（原始记录、索引与设置都会复制，约 ', 3) + lb.disk_mb + t(' MB）。新区块名称：', 1), lb.name + t(' 副本', 1));
   if (name === null) return;
   const clean = name.trim();
-  if (!clean) { showToast('区块名称不能为空', true); return; }
-  showToast('📋 正在复制「' + lb.name + '」→「' + clean + '」…');
+  if (!clean) { showToast(t('区块名称不能为空'), true); return; }
+  showToast(t('📋 正在复制「', 2) + lb.name + t('」→「', 3) + clean + t('」…', 1));
   try {
     const res = await fetch('/api/lobes/' + encodeURIComponent(lobeId) + '/duplicate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -3304,9 +3927,9 @@ async function duplicateLobe(lobeId) {
       throw new Error(e.detail || 'HTTP ' + res.status);
     }
     const out = await res.json();
-    showToast('✓ 已复制为「' + out.lobe.name + '」(' + out.disk_mb + ' MB · ' + (out.elapsed_ms / 1000).toFixed(1) + 's)');
+    showToast(t('✓ 已复制为「', 2) + out.lobe.name + t('」(', 3) + out.disk_mb + ' MB · ' + (out.elapsed_ms / 1000).toFixed(1) + 's)');
   } catch (err) {
-    showToast('复制区块失败: ' + err.message, true);
+    showToast(t('复制区块失败: ', 2) + err.message, true);
   }
   await refreshStatus();
 }
@@ -3321,7 +3944,10 @@ function openEditLobeModal(lobeId) {
   if (ltEl) ltEl.value = lb.lobe_type || 'normal';
   const descEl = byId('editLobeDesc');
   if (descEl) descEl.value = lb.description || '';
+  const projEl = byId('editLobeProject');
+  if (projEl) projEl.value = lb.project_name || '';
   updateDescCounter('editLobeDesc', 'editLobeDescCount');
+  renderIndexModeOptions('editIndexMode', imode);
   byId('editIndexMode').value = imode;
   byId('editSlotBudget').value = lb.slot_budget === undefined ? 57344 : lb.slot_budget;
   byId('editCompilePolicy').value = lb.compile_policy || 'uncapped';
@@ -3335,19 +3961,19 @@ function openEditLobeModal(lobeId) {
   if (imode === 'kv_budget') {
     const curBits = im.exists ? (im.kv_bits || 4) : (lb.kv_bits || 3);
     const bitNote = (im.exists && lb.kv_bits && curBits !== lb.kv_bits)
-      ? ' <span style="color:var(--amber);">(当前文件 ' + curBits + '-bit，点重编译可转为 ' + lb.kv_bits + '-bit)</span>'
+      ? t(' <span style="color:var(--amber);">(当前文件 ', 2) + curBits + t('-bit，点重编译可转为 ', 3) + lb.kv_bits + '-bit)</span>'
       : ' · ' + curBits + '-bit';
-    statLine = lb.num_engrams + ' 块 · ' + (lb.slot_count || im.compiled_tokens || 0) + ' Token · 突触场 ' +
-      (im.total_slots || 0) + ' 槽' + bitNote + ' · 磁盘 ' + (im.file_mb === undefined ? (lb.disk_mb || 0) : im.file_mb) + 'M' +
-      (lb.over_budget ? '<br><span style="color:var(--amber);">当前超出预算 ' + ((im.total_slots || 0) - lb.slot_budget) + ' 槽</span>' : '');
+    statLine = lb.num_engrams + t(' 块 · ', 3) + (lb.slot_count || im.compiled_tokens || 0) + t(' Token · 突触场 ', 3) +
+      (im.total_slots || 0) + t(' 槽', 3) + bitNote + t(' · 磁盘 ', 3) + (im.file_mb === undefined ? (lb.disk_mb || 0) : im.file_mb) + 'M' +
+      (lb.over_budget ? t('<br><span style="color:var(--amber);">当前超出预算 ', 2) + ((im.total_slots || 0) - lb.slot_budget) + t(' 槽</span>', 1) : '');
   } else {
     const idxDesc = im.exists
-      ? (im.win_count ? im.win_count + '窗(' + (im.hidden_mb || 0) + 'M)' : '') +
+      ? (im.win_count ? im.win_count + t('窗(', 3) + (im.hidden_mb || 0) + 'M)' : '') +
         (im.win_count && im.k2_slots ? ' + ' : '') +
         (im.k2_slots ? im.k2_slots + ' Key(' + (im.key2_mb || 0) + 'M)' : '') +
-        ' · 索引 ' + (im.file_mb || 0) + 'M'
-      : '<span style="color:var(--amber);">尚未按当前模式编译（在区块列表点「⚡ 凝练/同步突触场」即可构建）</span>';
-    statLine = lb.num_engrams + ' 块 · ' + (lb.slot_count || 0) + ' Token · 0 裁剪 · ' + idxDesc;
+        t(' · 索引 ', 3) + (im.file_mb || 0) + 'M'
+      : t('<span style="color:var(--amber);">尚未按当前模式编译（在区块列表点「⚡ 凝练/同步突触场」即可构建）</span>');
+    statLine = lb.num_engrams + t(' 块 · ', 3) + (lb.slot_count || 0) + t(' Token · 0 裁剪 · ', 3) + idxDesc;
   }
   byId('editLobeStats').innerHTML = statLine;
   byId('editLobeModal').classList.add('open');
@@ -3360,14 +3986,16 @@ function closeEditLobeModal() {
 async function saveEditLobe(silent = false) {
   const lid = byId('editLobeId').value;
   const name = byId('editLobeName').value.trim();
-  if (!name) { showToast('区块名称不能为空', true); return false; }
+  if (!name) { showToast(t('区块名称不能为空'), true); return false; }
   const ltEl = byId('editLobeType');
   const descEl = byId('editLobeDesc');
+  const projEl = byId('editLobeProject');
   const body = Object.assign(
     {
       name,
       lobe_type: ltEl ? ltEl.value : undefined,
       description: descEl ? descEl.value.trim() : undefined,
+      project_name: projEl ? projEl.value.trim() : undefined,
     },
     readSlotOpts('editSlotBudget', 'editCompilePolicy', 'editIndexMode', 'editKvBits')
   );
@@ -3385,23 +4013,23 @@ async function saveEditLobe(silent = false) {
       const mShort = (INDEX_MODE_META[out.lobe.index_mode] || INDEX_MODE_META.kv_budget).short;
       let tail = '';
       if (out.mode_changed && out.needs_compile) {
-        tail = '；索引架构已变更，点区块列表的「⚡ 凝练/同步突触场」即可直接重编译（无需重新导入）';
+        tail = t('；索引架构已变更，点区块列表的「⚡ 凝练/同步突触场」即可直接重编译（无需重新导入）');
       } else if (out.kv_bits_changed && out.needs_compile) {
-        tail = '；KV 量化位宽已改为 ' + out.lobe.kv_bits + '-bit，点「🔁 全量重编译」或「⚡ 凝练/同步突触场」立即生效并缩小磁盘体积';
+        tail = t('；KV 量化位宽已改为 ', 2) + out.lobe.kv_bits + t('-bit，点「🔁 全量重编译」或「⚡ 凝练/同步突触场」立即生效并缩小磁盘体积', 1);
       } else if (out.lobe.index_mode === 'kv_budget' && out.over_budget && out.lobe.compile_policy === 'auto_prune') {
-        tail = '；当前 ' + out.total_slots + ' 槽已超出预算，可点「✂️ 立即裁剪」';
+        tail = t('；当前 ', 2) + out.total_slots + t(' 槽已超出预算，可点「✂️ 立即裁剪」', 1);
       }
       const extra = out.lobe.index_mode === 'kv_budget'
         ? ' · ' + policyLabel(out.lobe.compile_policy) + ' · ' + (out.lobe.kv_bits || 3) + '-bit' +
-          (out.lobe.compile_policy === 'uncapped' ? '' : ' · 预算 ' + out.lobe.slot_budget + ' 槽')
+          (out.lobe.compile_policy === 'uncapped' ? '' : t(' · 预算 ', 2) + out.lobe.slot_budget + t(' 槽', 1))
         : '';
-      showToast('💾 已保存「' + out.lobe.name + '」：' + mShort + extra + tail);
+      showToast(t('💾 已保存「', 2) + out.lobe.name + t('」：', 3) + mShort + extra + tail);
       closeEditLobeModal();
     }
     await refreshStatus();
     return true;
   } catch (err) {
-    showToast('保存区块设置失败: ' + err.message, true);
+    showToast(t('保存区块设置失败: ', 2) + err.message, true);
     return false;
   }
 }
@@ -3410,20 +4038,20 @@ async function compactLobeIndex() {
   const lid = byId('editLobeId').value;
   const btn = byId('editCompactBtn');
   btn.disabled = true;
-  btn.textContent = '正在压缩…';
+  btn.textContent = t('正在压缩…');
   try {
     const res = await fetch('/api/lobes/' + encodeURIComponent(lid) + '/compact', { method: 'POST' });
     const out = await res.json();
     if (!res.ok) throw new Error(out.detail || res.statusText);
-    const msg = '索引磁盘占用 ' + out.before_mib + ' → ' + out.after_mib + ' MiB';
+    const msg = t('索引磁盘占用 ', 2) + out.before_mib + ' → ' + out.after_mib + ' MiB';
     if (byId('editLobeId').value === lid) byId('editLobeStats').textContent = msg;
     showToast(msg);
     await refreshStatus();
   } catch (err) {
-    showToast('压缩失败：' + err.message, true);
+    showToast(t('压缩失败：', 2) + err.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = '无损压缩现有索引';
+    btn.textContent = t('无损压缩现有索引');
   }
 }
 
@@ -3448,24 +4076,24 @@ function renderNeedsModel(st) {
   const known = st.models_known || 0;
   const dirs = (st.runtime && st.runtime.model_dirs) || [];
   let html = known
-    ? '列表中已登记 <b>' + known + '</b> 个本地模型，任选一个加载后即可使用全部记忆功能。'
-    : '未在任何扫描目录中发现本地 MLX 模型。可在模型管理中<b>直接填入模型目录的绝对路径</b>（目录内需含 <code>config.json</code> 与 <code>*.safetensors</code>），或打开<b>☁️ 模型下载中心</b>从 Hugging Face / 国内镜像 / 魔搭直接拉取一个。';
+    ? t('列表中已登记 <b>', 2) + known + t('</b> 个本地模型，任选一个加载后即可使用全部记忆功能。', 1)
+    : t('未在任何扫描目录中发现本地 MLX 模型。可在模型管理中<b>直接填入模型目录的绝对路径</b>（目录内需含 <code>config.json</code> 与 <code>*.safetensors</code>），或打开<b>☁️ 模型下载中心</b>从 Hugging Face / 国内镜像 / 魔搭直接拉取一个。');
   if (st.model_error) {
-    html += '<br /><span style="color:var(--red);">上次启动时加载失败：' + escHtml(st.model_error) + '</span>';
+    html += t('<br /><span style="color:var(--red);">上次启动时加载失败：', 2) + escHtml(st.model_error) + '</span>';
   }
   if (dirs.length) {
-    html += '<br /><span style="color:var(--ink-3);font-size:11.5px;font-family:ui-monospace,monospace;word-break:break-all;">自动扫描目录：' + dirs.map(escHtml).join(' · ') + '</span>';
+    html += t('<br /><span style="color:var(--ink-3);font-size:11.5px;font-family:ui-monospace,monospace;word-break:break-all;">自动扫描目录：', 2) + dirs.map(escHtml).join(' · ') + '</span>';
   }
   const d = byId('noModelDetail');
   if (d) d.innerHTML = html;
   const b = byId('noModelBanner');
   if (b) b.style.display = 'block';
   const topBadge = byId('topActiveModelBadge');
-  if (topBadge) topBadge.textContent = '未加载模型';
+  if (topBadge) topBadge.textContent = t('未加载模型');
   const railName = byId('railModelName');
-  if (railName) railName.textContent = '未加载模型';
+  if (railName) railName.textContent = t('未加载模型');
   const bq = byId('bannerQueryInfo');
-  if (bq) bq.innerHTML = '🔍 当前查询加载区块：<b style="color:var(--amber)">等待加载模型</b>';
+  if (bq) bq.innerHTML = t('🔍 当前查询加载区块：<b style="color:var(--amber)">等待加载模型</b>');
   const bw = byId('bannerWriteInfo');
   if (bw) bw.innerHTML = '';
   if (!autoOpenedModelModal) {
@@ -3490,7 +4118,7 @@ function renderLobePills(st) {
   if (!lobes.length) {
     const note = document.createElement('span');
     note.className = 'hint';
-    note.textContent = '暂无记忆区块，请先在「记忆分类管理」中创建。';
+    note.textContent = t('暂无记忆区块，请先在「记忆分类管理」中创建。');
     pillBox.appendChild(note);
     return;
   }
@@ -3500,8 +4128,8 @@ function renderLobePills(st) {
     const span = document.createElement('div');
     span.className = 'pill' + (isAct ? ' active' : '') + (!isCompat ? ' foreign-model' : '');
     span.title = isCompat
-      ? '绑定模型: ' + (lb.model_name || actMod.model_name || '') + '（与当前运行模型一致，支持多选合并）'
-      : '绑定模型: ' + (lb.model_name || '') + '（与当前运行模型不同，不可跨模型混选；点击可提示单独切换模型）';
+      ? t('绑定模型: ', 2) + (lb.model_name || actMod.model_name || '') + t('（与当前运行模型一致，支持多选合并）', 1)
+      : t('绑定模型: ', 2) + (lb.model_name || '') + t('（与当前运行模型不同，不可跨模型混选；点击可提示单独切换模型）', 1);
     span.onclick = () => toggleQueryLobe(lb.lobe_id);
     const mChip = lb.model_name
       ? '<span class="model-chip ' + (isCompat ? '' : 'foreign') + '">' + escHtml(shortModelTag(lb.model_name)) + '</span>'
@@ -3525,14 +4153,14 @@ function renderLobeManagement() {
   const activeSet = new Set(st.active_query_lobes || []);
   const writeLobe = st.default_write_lobe || '';
   const cnt = byId('lobeCountLabel');
-  if (cnt) cnt.textContent = '当前筛选 ' + lobes.length + ' / 共 ' + allLobes.length + ' 个区块 · 总磁盘 ' + (st.total_disk_mb || 0) + ' MB';
+  if (cnt) cnt.textContent = t('当前筛选 ', 2) + lobes.length + t(' / 共 ', 3) + allLobes.length + t(' 个区块 · 总磁盘 ', 3) + (st.total_disk_mb || 0) + ' MB';
   mgmt.innerHTML = '';
   if (!lobes.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-note';
     empty.textContent = lobeTypeFilter === 'global'
-      ? '当前还没有「全局记忆」分类。点右上「➕ 创建全局记忆分类」（默认全隐藏层 + 200 字简介），或切换到「📚 全部分类」查看已有普通区块。'
-      : '该分类筛选下暂无记忆区块。';
+      ? t('当前还没有「全局记忆」分类。点右上「➕ 创建全局记忆分类」（默认全隐藏层 + 200 字简介），或切换到「📚 全部分类」查看已有普通区块。')
+      : t('该分类筛选下暂无记忆区块。');
     mgmt.appendChild(empty);
     return;
   }
@@ -3545,12 +4173,15 @@ function renderLobeManagement() {
     const lid = attrStr(lb.lobe_id);
     const ltype = lb.lobe_type || 'normal';
     const typeTag = ltype === 'global'
-      ? '<span class="tag blue">🌐 全局记忆</span>'
+      ? t('<span class="tag blue">🌐 全局记忆</span>')
       : (ltype === 'router'
-        ? '<span class="tag violet">🧭 核心路由 3-bit KV</span>'
-        : '<span class="tag">📁 普通记忆</span>');
+        ? t('<span class="tag violet">🧭 核心路由 3-bit KV</span>')
+        : t('<span class="tag">📁 普通记忆</span>'));
     const ramTag = lb.is_loaded_in_ram
-      ? '<span class="tag green">🔥 已载入内存</span>'
+      ? t('<span class="tag green">🔥 已载入内存</span>')
+      : '';
+    const projTag = lb.project_name
+      ? t('<span class="tag cyan" title="项目记忆：外部 Agent 通过 MCP 的 project 参数读写该项目专属分类">📌 项目：', 2) + escHtml(lb.project_name) + '</span>'
       : '';
     const descHtml = lb.description
       ? '<div class="lobe-desc-preview">📝 ' + escHtml(lb.description) + '</div>'
@@ -3566,19 +4197,19 @@ function renderLobeManagement() {
         const pol = lb.compile_policy || 'uncapped';
         const kb = im.exists ? (im.kv_bits || 4) : (lb.kv_bits || 3);
         const capTxt = pol === 'uncapped'
-          ? ' · 突触场 ' + (im.total_slots || 0) + ' 槽 (' + kb + '-bit)'
-          : ' · 突触场 ' + (im.total_slots || 0) + ' / 预算 ' + lb.slot_budget + ' 槽 (' + kb + '-bit)' +
-            (lb.over_budget ? ' <span style="color:var(--amber);">(超出)</span>' : '');
+          ? t(' · 突触场 ', 2) + (im.total_slots || 0) + t(' 槽 (', 3) + kb + '-bit)'
+          : t(' · 突触场 ', 2) + (im.total_slots || 0) + t(' / 预算 ', 3) + lb.slot_budget + t(' 槽 (', 3) + kb + '-bit)' +
+            (lb.over_budget ? t(' <span style="color:var(--amber);">(超出)</span>') : '');
         modeStatLine = '<div class="lobe-sub">' + policyLabel(pol) + capTxt + '</div>';
       } else if (im.exists) {
         const parts = [];
-        if (im.win_count) parts.push(im.win_count + '窗(' + (im.hidden_mb || 0) + 'M)');
+        if (im.win_count) parts.push(im.win_count + t('窗(', 3) + (im.hidden_mb || 0) + 'M)');
         if (im.k2_slots) parts.push(im.k2_slots + ' Key(' + (im.key2_mb || 0) + 'M)');
-        modeStatLine = '<div class="lobe-sub">0 裁剪 · ' + (parts.join(' + ') || '已编译') + ' · 索引 ' + (im.file_mb || 0) + 'M</div>';
+        modeStatLine = t('<div class="lobe-sub">0 裁剪 · ', 2) + (parts.join(' + ') || t('已编译')) + t(' · 索引 ', 3) + (im.file_mb || 0) + 'M</div>';
       } else if (lb.num_engrams > 0) {
-        modeStatLine = '<div class="lobe-sub" style="color:var(--amber);">⚠️ 待按当前架构凝练索引（原文 ' + lb.num_engrams + ' 块在库）</div>';
+        modeStatLine = t('<div class="lobe-sub" style="color:var(--amber);">⚠️ 待按当前架构凝练索引（原文 ', 2) + lb.num_engrams + t(' 块在库）</div>', 1);
       } else {
-        modeStatLine = '<div class="lobe-sub" style="color:var(--ink-3);">0 裁剪全量覆盖 · 待导入数据</div>';
+        modeStatLine = t('<div class="lobe-sub" style="color:var(--ink-3);">0 裁剪全量覆盖 · 待导入数据</div>');
       }
     }
     const canEdit = !!(lb.compile_policy || lb.index_mode);
@@ -3587,47 +4218,47 @@ function renderLobeManagement() {
     if (lp.has_project && lp.folder_groups && lp.folder_groups.length) {
       const chips = lp.folder_groups.slice(0, 3).map(g =>
         '<span class="proj-size-pill" title="' + escHtml(g.path) + '">📁 ' + escHtml(g.name) +
-        ' · ' + g.file_count + '文件 · ' + formatBytes(g.total_bytes) + '</span>'
+        ' · ' + g.file_count + t('文件 · ', 3) + formatBytes(g.total_bytes) + '</span>'
       ).join('');
       const more = lp.folder_groups.length > 3
-        ? '<span class="hint">+' + (lp.folder_groups.length - 3) + ' 个目录</span>' : '';
+        ? '<span class="hint">+' + (lp.folder_groups.length - 3) + t(' 个目录</span>', 1) : '';
       projLine =
         '<div class="lobe-proj-box">' +
-          '<span>🔗 已关联本地项目：</span>' + chips + more +
-          '<button class="secondary xs" type="button" onclick="openLocalProjectModal(\'' + lid + '\')" title="重新打开目录树并还原上次展开路径与选中文件，支持增删文件/添加新目录">✏️ 编辑选中</button>' +
-          '<button class="secondary xs" type="button" onclick="quickSyncLobeProject(\'' + lid + '\')" title="按 SHA-256 哈希极速过检变更文件并增量同步">🔄 增量同步</button>' +
-          '<button class="secondary xs" type="button" onclick="focusPasteForLobe(\'' + lid + '\')" title="在上方粘贴框向此区块二次粘贴文本或 file_path 源码更新">📋 二次粘贴</button>' +
+          t('<span>🔗 已关联本地项目：</span>', 3) + chips + more +
+          '<button class="secondary xs" type="button" onclick="openLocalProjectModal(\'' + lid + t('\')" title="重新打开目录树并还原上次展开路径与选中文件，支持增删文件/添加新目录">✏️ 编辑选中</button>', 3) +
+          '<button class="secondary xs" type="button" onclick="quickSyncLobeProject(\'' + lid + t('\')" title="按 SHA-256 哈希极速过检变更文件并增量同步">🔄 增量同步</button>', 3) +
+          '<button class="secondary xs" type="button" onclick="focusPasteForLobe(\'' + lid + t('\')" title="在上方粘贴框向此区块二次粘贴文本或 file_path 源码更新">📋 二次粘贴</button>', 3) +
         '</div>';
     }
     row.innerHTML =
       '<div style="min-width:0;flex:1;">' +
         '<div class="lobe-name">' +
-          '<span>' + escHtml(lb.name) + '</span>' + typeTag + mChip +
+          '<span>' + escHtml(lb.name) + '</span>' + typeTag + projTag + mChip +
           (lb.index_mode ? indexModeBadge(imode) : '') +
           ramTag +
-          (isAct ? '<span class="tag green">查询中</span>' : '') +
-          (isWr ? '<span class="tag violet">写入中</span>' : '') +
+          (isAct ? t('<span class="tag green">查询中</span>') : '') +
+          (isWr ? t('<span class="tag violet">写入中</span>') : '') +
         '</div>' +
-        '<div class="lobe-meta">' + lb.num_engrams + ' 块 · ' + lb.slot_count + ' Token · ' + lb.disk_mb + ' MB · ID: <code>' + escHtml(lb.lobe_id) + '</code></div>' +
+        '<div class="lobe-meta">' + lb.num_engrams + t(' 块 · ', 3) + lb.slot_count + ' Token · ' + lb.disk_mb + ' MB · ID: <code>' + escHtml(lb.lobe_id) + '</code></div>' +
         descHtml +
         modeStatLine +
         projLine +
       '</div>' +
       '<div class="lobe-acts">' +
-        '<button class="secondary xs" type="button" title="选择或编辑该区块关联的本地项目目录（支持多目录多选与哈希增量更新）" ' +
-          'onclick="openLocalProjectModal(\'' + lid + '\')">📁 ' + (lp.has_project ? '编辑项目' : '选本地项目') + '</button>' +
-        '<button class="secondary xs" type="button" title="把该区块的原始记录增量凝练/同步进皮层突触感知场索引" ' +
-          (distillBusy ? 'disabled ' : '') + 'onclick="startDistill48MB(\'' + lid + '\')">⚡ 凝练/同步突触场</button>' +
-        '<button class="secondary xs" type="button" title="把该区块全部原始记录从头重新编译一遍" ' +
-          (distillBusy ? 'disabled ' : '') + 'onclick="startFullRebuild(\'' + lid + '\')">🔁 全量重编译</button>' +
-        '<button class="secondary xs" type="button" title="查看该区块的记忆明细，并按条删除" onclick="openSynDetail(\'' + lid + '\')">🧬 记忆明细</button>' +
+        t('<button class="secondary xs" type="button" title="选择或编辑该区块关联的本地项目目录（支持多目录多选与哈希增量更新）" ', 3) +
+          'onclick="openLocalProjectModal(\'' + lid + '\')">📁 ' + (lp.has_project ? t('编辑项目') : t('选本地项目')) + '</button>' +
+        t('<button class="secondary xs" type="button" title="把该区块的原始记录增量凝练/同步进皮层突触感知场索引" ', 3) +
+          (distillBusy ? 'disabled ' : '') + 'onclick="startDistill48MB(\'' + lid + t('\')">⚡ 凝练/同步突触场</button>', 3) +
+        t('<button class="secondary xs" type="button" title="把该区块全部原始记录从头重新编译一遍" ', 3) +
+          (distillBusy ? 'disabled ' : '') + 'onclick="startFullRebuild(\'' + lid + t('\')">🔁 全量重编译</button>', 3) +
+        t('<button class="secondary xs" type="button" title="查看该区块的记忆明细，并按条删除" onclick="openSynDetail(\'', 3) + lid + t('\')">🧬 记忆明细</button>', 3) +
         (canEdit
-          ? '<button class="secondary xs" type="button" title="复制出一个数据和设置完全相同的新区块" onclick="duplicateLobe(\'' + lid + '\')">📋 复制</button>' +
-            '<button class="secondary xs" type="button" title="修改名称、索引架构模式与槽位预算" onclick="openEditLobeModal(\'' + lid + '\')">✏️ 编辑</button>'
+          ? t('<button class="secondary xs" type="button" title="复制出一个数据和设置完全相同的新区块" onclick="duplicateLobe(\'', 2) + lid + t('\')">📋 复制</button>', 3) +
+            t('<button class="secondary xs" type="button" title="修改名称、索引架构模式与槽位预算" onclick="openEditLobeModal(\'', 3) + lid + t('\')">✏️ 编辑</button>', 1)
           : '') +
-        '<button class="secondary xs" type="button" title="' + (isCompat ? '单独挂载此区块' : '自动卸载旧模型，切换至该区块绑定的模型并挂载') +
-          '" onclick="soloSelectLobe(\'' + lid + '\')">' + (isCompat ? '仅用此块' : '⚡ 切模型并用') + '</button>' +
-        '<button class="danger" type="button" onclick="deleteLobe(\'' + lid + '\', \'' + attrStr(lb.name) + '\', ' + lb.num_engrams + ')">🗑️ 删区块</button>' +
+        '<button class="secondary xs" type="button" title="' + (isCompat ? t('单独挂载此区块') : t('自动卸载旧模型，切换至该区块绑定的模型并挂载')) +
+          '" onclick="soloSelectLobe(\'' + lid + '\')">' + (isCompat ? t('仅用此块') : t('⚡ 切模型并用')) + '</button>' +
+        '<button class="danger" type="button" onclick="deleteLobe(\'' + lid + '\', \'' + attrStr(lb.name) + '\', ' + lb.num_engrams + t(')">🗑️ 删区块</button>', 3) +
       '</div>';
     mgmt.appendChild(row);
   }
@@ -3644,6 +4275,7 @@ async function refreshStatus() {
     cachedState = st;
     if (st.needs_model) { renderNeedsModel(st); renderModelModalList(); return; }
     hideNeedsModel();
+    maybeRefreshVerifyBadge();
 
     const wpBtn = byId('clearWorkPoolBtn');
     if (wpBtn) wpBtn.style.display = 'inline-block';
@@ -3669,7 +4301,7 @@ async function refreshStatus() {
       const hasGdn = st.has_gdn_layers !== false;
       const intTitle = byId('v9IntuitionTitle');
       if (intTitle) {
-        intTitle.textContent = hasGdn ? '🧠 皮层突触感知场 (GDN+FA)' : '🧠 Gemma 4 神经漏斗突触场';
+        intTitle.textContent = hasGdn ? t('🧠 皮层突触感知场 (GDN+FA)') : t('🧠 Gemma 4 神经漏斗突触场');
       }
       const intSel = byId('v9IntuitionSelect');
       if (intSel) {
@@ -3677,8 +4309,8 @@ async function refreshStatus() {
         const opt48 = intSel.querySelector('option[value="48mb_only"]');
         if (opt48) {
           opt48.textContent = hasGdn
-            ? '🟢 纯快权重极简模式（仅 Qwen GDN 架构 · 不唤醒局部全精度）'
-            : '🟢 纯快权重模式（当前模型无 GDN 层，已自动切至双轨融合）';
+            ? t('🟢 纯快权重极简模式（仅 Qwen GDN 架构 · 不唤醒局部全精度）')
+            : t('🟢 纯快权重模式（当前模型无 GDN 层，已自动切至双轨融合）');
         }
       }
       const badge = byId('v9IntuitionBadge');
@@ -3689,7 +4321,7 @@ async function refreshStatus() {
           ? ' <span style="color:var(--amber);">[' + escHtml(st.mode_fallback_note) + ']</span>'
           : '';
         if (!lb0) {
-          badge.innerHTML = '<span style="color:var(--ink-3);">请先在下方「🔍 查询区块」中选择区块</span>' + fbHtml;
+          badge.innerHTML = t('<span style="color:var(--ink-3);">请先在下方「🔍 查询区块」中选择区块</span>', 2) + fbHtml;
         } else {
           const imode0 = lb0.index_mode || 'kv_budget';
           const im = lb0.intuition_48mb || {};
@@ -3700,25 +4332,25 @@ async function refreshStatus() {
           if (imode0 !== 'kv_budget') {
             const mLbl = (INDEX_MODE_META[imode0] && INDEX_MODE_META[imode0].short) || imode0;
             const segs = [];
-            if (im.win_count) segs.push(im.win_count + '窗(' + (im.hidden_mb || 0) + 'M)');
+            if (im.win_count) segs.push(im.win_count + t('窗(', 3) + (im.hidden_mb || 0) + 'M)');
             if (im.k2_slots) segs.push(im.k2_slots + ' Key(' + (im.key2_mb || 0) + 'M)');
-            sizeTag = mLbl + ' · ' + (segs.join(' + ') || '0 裁剪') + ' · 磁盘 ' + fMb + 'M';
+            sizeTag = mLbl + ' · ' + (segs.join(' + ') || t('0 裁剪')) + t(' · 磁盘 ', 3) + fMb + 'M';
           } else {
-            const kb0 = (im.kv_bits || lb0.kv_bits || 4) + '-bit场 ';
+            const kb0 = (im.kv_bits || lb0.kv_bits || 4) + t('-bit场 ', 1);
             sizeTag = (im.has_gdn !== false && hasGdn)
-              ? 'GDN ' + gdnMb + 'M + ' + kb0 + faMb + 'M · 磁盘 ' + fMb + 'M'
-              : 'Layer-5 ' + kb0 + faMb + 'M · 磁盘 ' + fMb + 'M';
+              ? 'GDN ' + gdnMb + 'M + ' + kb0 + faMb + t('M · 磁盘 ', 3) + fMb + 'M'
+              : 'Layer-5 ' + kb0 + faMb + t('M · 磁盘 ', 3) + fMb + 'M';
           }
-          const slotInfo = imode0 === 'kv_budget' ? ' · ' + (im.total_slots || 0) + '槽' : ' · 0 裁剪';
+          const slotInfo = imode0 === 'kv_budget' ? ' · ' + (im.total_slots || 0) + t('槽', 1) : t(' · 0 裁剪');
           if (!im.exists) {
             const mName0 = (INDEX_MODE_META[imode0] && INDEX_MODE_META[imode0].short) || imode0;
-            badge.innerHTML = '<span style="color:var(--amber);">⏳【' + escHtml(lb0.name) + '】未编译 (' + mName0 + ' · ' + lb0.num_engrams + ' 块待编译)</span>' + fbHtml;
+            badge.innerHTML = t('<span style="color:var(--amber);">⏳【', 2) + escHtml(lb0.name) + t('】未编译 (', 3) + mName0 + ' · ' + lb0.num_engrams + t(' 块待编译)</span>', 3) + fbHtml;
           } else if (im.needs_rebuild || im.compiled_count < lb0.num_engrams) {
             const diff = Math.max(0, lb0.num_engrams - im.compiled_count);
-            badge.innerHTML = '<span style="color:var(--blue);">⚡ ' + sizeTag + ' (' + im.compiled_count + '块/' + (im.compiled_tokens / 10000).toFixed(1) + '万词' + slotInfo + ') · 待同步 +' + diff + ' 块</span>' + fbHtml;
+            badge.innerHTML = '<span style="color:var(--blue);">⚡ ' + sizeTag + ' (' + im.compiled_count + t('块/', 3) + (im.compiled_tokens / 10000).toFixed(1) + t('万词', 3) + slotInfo + t(') · 待同步 +', 3) + diff + t(' 块</span>', 3) + fbHtml;
           } else {
-            const mountTag = st.global_intuition_active ? '🔥 已就绪' : '💾 磁盘就绪';
-            badge.innerHTML = '<span style="color:var(--green);">✅ ' + mountTag + ' · ' + sizeTag + ' (' + im.compiled_count + '块/' + (im.compiled_tokens / 10000).toFixed(1) + '万词' + slotInfo + ')</span>' + fbHtml;
+            const mountTag = st.global_intuition_active ? t('🔥 已就绪') : t('💾 磁盘就绪');
+            badge.innerHTML = '<span style="color:var(--green);">✅ ' + mountTag + ' · ' + sizeTag + ' (' + im.compiled_count + t('块/', 3) + (im.compiled_tokens / 10000).toFixed(1) + t('万词', 3) + slotInfo + ')</span>' + fbHtml;
           }
         }
       }
@@ -3728,18 +4360,18 @@ async function refreshStatus() {
     if (memoryStat) {
       memoryStat.textContent = st.active_metal_gb + 'G';
       memoryStat.title = st.loaded_model_mib === null || st.loaded_model_mib === undefined ? '' : [
-        '底座 ' + st.loaded_model_mib + ' MiB',
-        '驻留索引 ' + st.resident_indices_mib + ' MiB',
-        '工作池 ' + st.working_pool_mib + ' MiB',
-        '工作池快照 ' + st.working_snapshots_mib + ' MiB（可能共享张量）',
-        '分配器缓存 ' + st.cache_metal_mb + ' MiB',
-        '本进程峰值 ' + st.peak_metal_gb + ' GiB',
+        t('底座 ', 2) + st.loaded_model_mib + ' MiB',
+        t('驻留索引 ', 2) + st.resident_indices_mib + ' MiB',
+        t('工作池 ', 2) + st.working_pool_mib + ' MiB',
+        t('工作池快照 ', 2) + st.working_snapshots_mib + t(' MiB（可能共享张量）', 1),
+        t('分配器缓存 ', 2) + st.cache_metal_mb + ' MiB',
+        t('本进程峰值 ', 2) + st.peak_metal_gb + ' GiB',
       ].join(String.fromCharCode(10));
     }
     const lobeStat = byId('stLobe');
     if (lobeStat) lobeStat.textContent = st.synaptic_lobe_mb + 'M';
     const engStat = byId('stEngrams');
-    if (engStat) engStat.textContent = (st.total_all_engrams === undefined ? st.num_engrams : st.total_all_engrams) + '块';
+    if (engStat) engStat.textContent = (st.total_all_engrams === undefined ? st.num_engrams : st.total_all_engrams) + t('块', 1);
     const neuStat = byId('stNeurons');
     if (neuStat) neuStat.textContent = (st.total_mlp_neurons || 0);
 
@@ -3747,7 +4379,7 @@ async function refreshStatus() {
     const topBadge = byId('topActiveModelBadge');
     if (topBadge && actMod.model_name) {
       topBadge.textContent = shortModelTag(actMod.model_name);
-      topBadge.title = '当前独占运行模型: ' + actMod.model_name + String.fromCharCode(10) + '路径: ' + (actMod.model_path || '');
+      topBadge.title = t('当前独占运行模型: ', 2) + actMod.model_name + String.fromCharCode(10) + t('路径: ', 3) + (actMod.model_path || '');
     }
     const railName = byId('railModelName');
     if (railName && actMod.model_name) railName.textContent = shortModelTag(actMod.model_name);
@@ -3767,26 +4399,26 @@ async function refreshStatus() {
       if (gMode === '48mb_only') {
         const gdnMb = st.gdn_state_mb || 0;
         const faMb = st.fa_field_mb || 0;
-        qBanner.innerHTML = '🟢 纯快权重极简模式：<b style="color:var(--green)">【' + (qNames.length ? qNames.map(escHtml).join(' + ') : '无') + '】</b> <span style="color:var(--ink-3)">(GDN ' + gdnMb + 'M + ' + faKb + '场 ' + faMb + 'M 直出 · 0 局部放大镜槽位)</span>';
+        qBanner.innerHTML = t('🟢 纯快权重极简模式：<b style="color:var(--green)">【', 2) + (qNames.length ? qNames.map(escHtml).join(' + ') : t('无')) + t('】</b> <span style="color:var(--ink-3)">(GDN ', 3) + gdnMb + 'M + ' + faKb + t('场 ', 3) + faMb + t('M 直出 · 0 局部放大镜槽位)</span>', 1);
       } else {
         const gNote = (gMode === 'hybrid' && st.global_intuition_active)
           ? (st.has_gdn_layers !== false
-            ? 'GDN快权重+' + faKb + '突触感知场 + 深层注意力意识注视(0向量/0词表) · '
-            : 'Gemma4 Layer-5神经漏斗突触场 + 深层注意力意识注视(0向量/0词表) · ')
-          : '深层注意力意识注视(0向量/0词表) · ';
+            ? t('GDN快权重+', 2) + faKb + t('突触感知场 + 深层注意力意识注视(0向量/0词表) · ', 1)
+            : t('Gemma4 Layer-5神经漏斗突触场 + 深层注意力意识注视(0向量/0词表) · '))
+          : t('深层注意力意识注视(0向量/0词表) · ');
         const wpKeys = st.working_pool_keys || [];
-        const wpFull = wpKeys.length ? wpKeys.join(', ') : '空(待提问注视唤醒)';
+        const wpFull = wpKeys.length ? wpKeys.join(', ') : t('空(待提问注视唤醒)');
         const wpShort = wpKeys.length > 6
-          ? wpKeys.slice(0, 6).map(k => '#' + (k.split(':#')[1] || k)).join(', ') + ' 等' + wpKeys.length + '块'
+          ? wpKeys.slice(0, 6).map(k => '#' + (k.split(':#')[1] || k)).join(', ') + t(' 等', 3) + wpKeys.length + t('块', 1)
           : wpFull;
-        qBanner.title = wpKeys.length ? '当前驻留全精度中央凹块: ' + wpFull : '';
-        qBanner.innerHTML = '🔍 查询区块：<b style="color:var(--blue)">【' + (qNames.length ? qNames.map(escHtml).join(' + ') : '无') + '】</b> <span style="color:var(--ink-3)">(' + gNote + '中央凹池 ' + (st.active_engrams || 0) + ' 块 · ' + (st.total_mlp_neurons || 0) + ' 槽位)</span>';
+        qBanner.title = wpKeys.length ? t('当前驻留全精度中央凹块: ', 2) + wpFull : '';
+        qBanner.innerHTML = t('🔍 查询区块：<b style="color:var(--blue)">【', 2) + (qNames.length ? qNames.map(escHtml).join(' + ') : t('无')) + t('】</b> <span style="color:var(--ink-3)">(', 3) + gNote + t('中央凹池 ', 3) + (st.active_engrams || 0) + t(' 块 · ', 3) + (st.total_mlp_neurons || 0) + t(' 槽位)</span>', 1);
       }
     }
     const wBanner = byId('bannerWriteInfo');
     if (wBanner) {
-      wBanner.innerHTML = '🤖 运行模型：<b style="color:var(--blue)">' + escHtml(shortModelTag(actMod.model_name || '-')) +
-        '</b>　✍️ 写入区块：<b style="color:var(--violet)">【' + escHtml(st.default_write_lobe_name || '-') + '】</b>';
+      wBanner.innerHTML = t('🤖 运行模型：<b style="color:var(--blue)">', 2) + escHtml(shortModelTag(actMod.model_name || '-')) +
+        t('</b>　✍️ 写入区块：<b style="color:var(--violet)">【', 3) + escHtml(st.default_write_lobe_name || '-') + t('】</b>', 1);
     }
 
     // 3. Write-target dropdowns and the memory-detail filter.
@@ -3795,16 +4427,16 @@ async function refreshStatus() {
     const prevFilter = (viewSel && viewSel.value) || 'all_active';
     if (compSel) compSel.innerHTML = '';
     if (impSel) impSel.innerHTML = '';
-    if (viewSel) viewSel.innerHTML = '<option value="all_active">当前已选查询区块 (' + qNames.length + ')</option>';
+    if (viewSel) viewSel.innerHTML = t('<option value="all_active">当前已选查询区块 (', 2) + qNames.length + ')</option>';
 
     lobes.forEach(lb => {
       const isCompat = lb.is_model_compatible !== false;
       const mTag = lb.model_name ? ' [' + shortModelTag(lb.model_name) + ']' : '';
-      const opt1 = new Option(lb.name + ' (' + lb.num_engrams + ')' + (isCompat ? '' : ' [需切模型]'), lb.lobe_id, false, lb.lobe_id === writeLobe);
-      const opt2 = new Option(lb.name + ' (' + lb.num_engrams + '块)' + mTag, lb.lobe_id, false, lb.lobe_id === writeLobe);
+      const opt1 = new Option(lb.name + ' (' + lb.num_engrams + ')' + (isCompat ? '' : t(' [需切模型]')), lb.lobe_id, false, lb.lobe_id === writeLobe);
+      const opt2 = new Option(lb.name + ' (' + lb.num_engrams + t('块)', 3) + mTag, lb.lobe_id, false, lb.lobe_id === writeLobe);
       opt1.disabled = !isCompat;
       opt2.disabled = !isCompat;
-      const opt3 = new Option('仅看：' + lb.name + ' (' + lb.num_engrams + ')' + mTag, lb.lobe_id, false, lb.lobe_id === prevFilter);
+      const opt3 = new Option(t('仅看：', 2) + lb.name + ' (' + lb.num_engrams + ')' + mTag, lb.lobe_id, false, lb.lobe_id === prevFilter);
       if (compSel) compSel.add(opt1);
       if (impSel) impSel.add(opt2);
       if (viewSel) viewSel.add(opt3);
@@ -3822,7 +4454,7 @@ async function refreshStatus() {
     list.innerHTML = '';
     const synapses = st.synapses || [];
     if (!synapses.length) {
-      list.innerHTML = '<div class="empty-note">当前所选区块暂无记忆。在「📥 数据导入」中灌入外部数据，或在聊天中产生新记忆即可写入该区块。</div>';
+      list.innerHTML = t('<div class="empty-note">当前所选区块暂无记忆。在「📥 数据导入」中灌入外部数据，或在聊天中产生新记忆即可写入该区块。</div>');
       return;
     }
     synapses.slice().reverse().forEach(s => {
@@ -3831,7 +4463,7 @@ async function refreshStatus() {
       const prev = String(s.preview || '');
       const prevShort = prev.slice(0, 260) + (prev.length > 260 ? '…' : '');
       const tsInfo = s.updated_time_str && s.updated_time_str !== s.created_time_str
-        ? '🕒 创建 ' + escHtml(s.created_time_str || '') + ' · ✏️ 更新 ' + escHtml(s.updated_time_str || '')
+        ? t('🕒 创建 ', 2) + escHtml(s.created_time_str || '') + t(' · ✏️ 更新 ', 3) + escHtml(s.updated_time_str || '')
         : '🕒 ' + escHtml(s.created_time_str || '');
       div.innerHTML =
         '<div class="syn-head">' +
@@ -3839,11 +4471,11 @@ async function refreshStatus() {
             '<span class="lobe-tag">' + escHtml(s.lobe_name || '') + '</span> #' + s.engram_id + ' · ' + tsInfo +
           '</span>' +
           '<div class="row">' +
-            '<button class="secondary xs" type="button" onclick="editSynapse(\'' + attrStr(s.lobe_id) + '\', ' + s.engram_id + ')">✏️ 修改</button>' +
-            '<button class="danger" type="button" onclick="deleteSynapse(\'' + attrStr(s.lobe_id) + '\', ' + s.engram_id + ')">🗑️ 删除</button>' +
+            '<button class="secondary xs" type="button" onclick="editSynapse(\'' + attrStr(s.lobe_id) + '\', ' + s.engram_id + t(')">✏️ 修改</button>', 3) +
+            '<button class="danger" type="button" onclick="deleteSynapse(\'' + attrStr(s.lobe_id) + '\', ' + s.engram_id + t(')">🗑️ 删除</button>', 3) +
           '</div>' +
         '</div>' +
-        '<div class="syn-meta">距今 ' + escHtml(s.age_str || '') + ' · 槽位 ' + s.neuron_count + ' · 鲜活度 ' + (s.freshness_pct === undefined ? 100 : s.freshness_pct) + '%</div>' +
+        t('<div class="syn-meta">距今 ', 3) + escHtml(s.age_str || '') + t(' · 槽位 ', 3) + s.neuron_count + t(' · 鲜活度 ', 3) + (s.freshness_pct === undefined ? 100 : s.freshness_pct) + '%</div>' +
         '<div class="syn-text">' + escHtml(prevShort) + '</div>';
       list.appendChild(div);
     });
@@ -3865,8 +4497,8 @@ async function openSynDetail(lobeId) {
   if (hint) {
     const lb = ((cachedState && cachedState.lobes) || []).find(x => x.lobe_id === lobeId);
     hint.textContent = lb
-      ? '区块「' + lb.name + '」· 点每条右侧「删除」即可从该区块物理切除这条记忆。'
-      : '点每条右侧「删除」即可从对应区块物理切除这条记忆。';
+      ? t('区块「', 2) + lb.name + t('」· 点每条右侧「删除」即可从该区块物理切除这条记忆。', 1)
+      : t('点每条右侧「删除」即可从对应区块物理切除这条记忆。');
   }
   const modal = byId('synDetailModal');
   if (modal) modal.classList.add('open');
@@ -3883,15 +4515,15 @@ function closeSynDetail() {
    ===================================================================== */
 function openIncompatModal(clickedLobe, currentActiveLobes) {
   pendingIncompatLobeId = clickedLobe.lobe_id;
-  const curNames = currentActiveLobes.map(x => '<b>【' + escHtml(x.name) + '】</b>(' + escHtml(x.model_name || '') + ')').join('、');
+  const curNames = currentActiveLobes.map(x => t('<b>【', 2) + escHtml(x.name) + t('】</b>(', 3) + escHtml(x.model_name || '') + ')').join(t('、'));
   const msgEl = byId('incompatModalMsg');
   msgEl.innerHTML =
-    '您当前已勾选运行中的区块：' + curNames + '。<br/>' +
-    '而您刚点击的区块 <b>【' + escHtml(clickedLobe.name) + '】</b> 绑定的是另一套模型：<b style="color:var(--amber)">' + escHtml(clickedLobe.model_name || '') + '</b>。<br/><br/>' +
-    '🔒 <b>为什么不能一起多选？</b><br/>' +
-    '1. 同一时间段内显存<b>只允许加载运行单一模型</b>，不允许多个大模型同时驻留运行；<br/>' +
-    '2. 不同模型的隐藏层维度与突触神经元空间不互通，只有<b>绑定同一模型</b>的区块才能共同多选加载。<br/><br/>' +
-    '您可以保持当前多选不变，或点击下方按钮<b>自动卸载当前模型、切换加载 ' + escHtml(shortModelTag(clickedLobe.model_name)) + ' 并单独挂载【' + escHtml(clickedLobe.name) + '】</b>。';
+    t('您当前已勾选运行中的区块：', 2) + curNames + t('。<br/>', 3) +
+    t('而您刚点击的区块 <b>【', 3) + escHtml(clickedLobe.name) + t('】</b> 绑定的是另一套模型：<b style="color:var(--amber)">', 3) + escHtml(clickedLobe.model_name || '') + t('</b>。<br/><br/>', 3) +
+    t('🔒 <b>为什么不能一起多选？</b><br/>', 3) +
+    t('1. 同一时间段内显存<b>只允许加载运行单一模型</b>，不允许多个大模型同时驻留运行；<br/>', 3) +
+    t('2. 不同模型的隐藏层维度与突触神经元空间不互通，只有<b>绑定同一模型</b>的区块才能共同多选加载。<br/><br/>', 3) +
+    t('您可以保持当前多选不变，或点击下方按钮<b>自动卸载当前模型、切换加载 ', 3) + escHtml(shortModelTag(clickedLobe.model_name)) + t(' 并单独挂载【', 3) + escHtml(clickedLobe.name) + t('】</b>。', 1);
   byId('incompatModal').classList.add('open');
 }
 
@@ -3917,7 +4549,7 @@ async function toggleQueryLobe(lobeId) {
     if (activeObjs.length > 0 && clickedLb) {
       const baseModelPath = activeObjs[0].model_path || '';
       if (clickedLb.model_path && baseModelPath && clickedLb.model_path !== baseModelPath) {
-        showToast('⚠️ 模型不兼容：【' + clickedLb.name + '】(' + clickedLb.model_name + ') 不能与【' + activeObjs[0].name + '】(' + activeObjs[0].model_name + ') 同时多选！', true);
+        showToast(t('⚠️ 模型不兼容：【', 2) + clickedLb.name + t('】(', 3) + clickedLb.model_name + t(') 不能与【', 3) + activeObjs[0].name + t('】(', 3) + activeObjs[0].model_name + t(') 同时多选！', 1), true);
         openIncompatModal(clickedLb, activeObjs);
         return;
       }
@@ -3931,8 +4563,8 @@ async function toggleQueryLobe(lobeId) {
   const needsModelSwitch = (nextArr.length === 1 && clickedLb && clickedLb.is_model_compatible === false);
   showToast(
     needsModelSwitch
-      ? '🔄 正在卸载旧模型并切换加载 ' + clickedLb.model_name + ' → 挂载【' + clickedLb.name + '】…'
-      : (nextArr.length >= 2 ? '正在联合加载同一模型下的 ' + nextArr.length + ' 个记忆区块…' : '正在切换激活查询区块…')
+      ? t('🔄 正在卸载旧模型并切换加载 ', 2) + clickedLb.model_name + t(' → 挂载【', 3) + clickedLb.name + t('】…', 1)
+      : (nextArr.length >= 2 ? t('正在联合加载同一模型下的 ', 2) + nextArr.length + t(' 个记忆区块…', 1) : t('正在切换激活查询区块…'))
   );
   try {
     const res = await fetch('/api/lobes/select', {
@@ -3940,15 +4572,15 @@ async function toggleQueryLobe(lobeId) {
       body: JSON.stringify({ active_query_lobes: nextArr }),
     });
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({ detail: '模型不兼容' }));
+      const errJson = await res.json().catch(() => ({ detail: t('模型不兼容') }));
       throw new Error(errJson.detail || 'HTTP ' + res.status);
     }
     const out = await res.json();
     if (out.model_switch && out.model_switch.switched) {
-      showToast('✓ 已切换至模型 ' + out.model_switch.model_name + ' (' + out.model_switch.load_seconds + 's) 并加载区块');
+      showToast(t('✓ 已切换至模型 ', 2) + out.model_switch.model_name + ' (' + out.model_switch.load_seconds + t('s) 并加载区块', 1));
     } else {
       const m = out.mount || {};
-      showToast('✓ 已加载查询区块 (' + (nextArr.length >= 2 ? '同模型多区块联合加载就绪' : '切换完成') + (m.elapsed_ms ? ', ' + m.elapsed_ms + ' ms' : '') + ')');
+      showToast(t('✓ 已加载查询区块 (', 2) + (nextArr.length >= 2 ? t('同模型多区块联合加载就绪') : t('切换完成')) + (m.elapsed_ms ? ', ' + m.elapsed_ms + ' ms' : '') + ')');
     }
     await fetchModelsList(false);
     await refreshStatus();
@@ -3963,8 +4595,8 @@ async function soloSelectLobe(lobeId) {
   const needSw = lb && lb.is_model_compatible === false;
   showToast(
     needSw
-      ? '🔄 正在卸载当前模型，热加载【' + lb.model_name + '】并挂载区块「' + lb.name + '」（请稍候数秒）…'
-      : '正在单独挂载并设为当前读写区块…'
+      ? t('🔄 正在卸载当前模型，热加载【', 2) + lb.model_name + t('】并挂载区块「', 3) + lb.name + t('」（请稍候数秒）…', 1)
+      : t('正在单独挂载并设为当前读写区块…')
   );
   try {
     const res = await fetch('/api/lobes/select', {
@@ -3972,19 +4604,19 @@ async function soloSelectLobe(lobeId) {
       body: JSON.stringify({ active_query_lobes: [lobeId], default_write_lobe: lobeId }),
     });
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({ detail: '切换失败' }));
+      const errJson = await res.json().catch(() => ({ detail: t('切换失败') }));
       throw new Error(errJson.detail || 'HTTP ' + res.status);
     }
     const out = await res.json();
     if (out.model_switch && out.model_switch.switched) {
-      showToast('✓ 已独占切换至模型【' + out.model_switch.model_name + '】(' + out.model_switch.load_seconds + 's · 显存 ' + out.model_switch.active_metal_gb + 'G) 并挂载「' + ((lb && lb.name) || '') + '」');
+      showToast(t('✓ 已独占切换至模型【', 2) + out.model_switch.model_name + t('】(', 3) + out.model_switch.load_seconds + t('s · 显存 ', 3) + out.model_switch.active_metal_gb + t('G) 并挂载「', 3) + ((lb && lb.name) || '') + t('」', 1));
     } else {
-      showToast('✓ 已切换至该区块独立读写');
+      showToast(t('✓ 已切换至该区块独立读写'));
     }
     await fetchModelsList(false);
     await refreshStatus();
   } catch (err) {
-    showToast('切换失败: ' + err.message, true);
+    showToast(t('切换失败: ', 2) + err.message, true);
   }
 }
 
@@ -3993,29 +4625,29 @@ async function selectAllLobes() {
   const compatLobes = cachedState.lobes.filter(l => l.is_model_compatible !== false);
   const foreignLobes = cachedState.lobes.filter(l => l.is_model_compatible === false);
   if (!compatLobes.length) {
-    showToast('⚠️ 当前运行模型下暂无已绑定的记忆区块，请先创建区块或切换模型！', true);
+    showToast(t('⚠️ 当前运行模型下暂无已绑定的记忆区块，请先创建区块或切换模型！'), true);
     return;
   }
   const compatIds = compatLobes.map(l => l.lobe_id);
-  showToast('正在合并加载当前模型下的 ' + compatIds.length + ' 个兼容区块…');
+  showToast(t('正在合并加载当前模型下的 ', 2) + compatIds.length + t(' 个兼容区块…', 1));
   try {
     const res = await fetch('/api/lobes/select', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ active_query_lobes: compatIds }),
     });
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({ detail: '合并失败' }));
+      const errJson = await res.json().catch(() => ({ detail: t('合并失败') }));
       throw new Error(errJson.detail || 'HTTP ' + res.status);
     }
     await refreshStatus();
     if (foreignLobes.length > 0) {
-      const fNames = foreignLobes.map(x => x.name + '[' + shortModelTag(x.model_name) + ']').join('、');
-      showToast('⚠️ 已合并当前模型下全部 ' + compatIds.length + ' 个区块；已自动跳过异构模型区块（' + fNames + '，不同模型不可同时运行）', true);
+      const fNames = foreignLobes.map(x => x.name + '[' + shortModelTag(x.model_name) + ']').join(t('、'));
+      showToast(t('⚠️ 已合并当前模型下全部 ', 2) + compatIds.length + t(' 个区块；已自动跳过异构模型区块（', 3) + fNames + t('，不同模型不可同时运行）', 1), true);
     } else {
-      showToast('✓ 已合并加载全部 ' + compatIds.length + ' 个同模型区块');
+      showToast(t('✓ 已合并加载全部 ', 2) + compatIds.length + t(' 个同模型区块', 1));
     }
   } catch (err) {
-    showToast('全选合并失败: ' + err.message, true);
+    showToast(t('全选合并失败: ', 2) + err.message, true);
   }
 }
 
@@ -4026,12 +4658,12 @@ async function onChangeWriteLobe(lobeId) {
       body: JSON.stringify({ default_write_lobe: lobeId }),
     });
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({ detail: '模型不兼容' }));
+      const errJson = await res.json().catch(() => ({ detail: t('模型不兼容') }));
       throw new Error(errJson.detail || 'HTTP ' + res.status);
     }
     await refreshStatus();
   } catch (err) {
-    showToast('切换写入区块失败: ' + err.message, true);
+    showToast(t('切换写入区块失败: ', 2) + err.message, true);
     await refreshStatus();
   }
 }
@@ -4043,8 +4675,8 @@ async function createLobeWithModel(name, modelId, slotOpts = null) {
   const willSwitch = targetMod && !targetMod.is_loaded;
   showToast(
     willSwitch
-      ? '🔄 正在切换加载模型【' + targetMod.name + '】并创建绑定区块「' + clean + '」（旧模型将先安全卸载）…'
-      : '正在创建分类区块「' + clean + '」…'
+      ? t('🔄 正在切换加载模型【', 2) + targetMod.name + t('】并创建绑定区块「', 3) + clean + t('」（旧模型将先安全卸载）…', 1)
+      : t('正在创建分类区块「', 2) + clean + t('」…', 1)
   );
   try {
     const res = await fetch('/api/lobes', {
@@ -4056,17 +4688,17 @@ async function createLobeWithModel(name, modelId, slotOpts = null) {
       })),
     });
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({ detail: '创建失败' }));
+      const errJson = await res.json().catch(() => ({ detail: t('创建失败') }));
       throw new Error(errJson.detail || 'HTTP ' + res.status);
     }
     const out = await res.json();
     const mName = (out.lobe && out.lobe.model_name) || out.active_model_name || '';
-    showToast('✓ 已创建区块「' + clean + '」(绑定模型: ' + mName + ') 并自动挂载激活！');
+    showToast(t('✓ 已创建区块「', 2) + clean + t('」(绑定模型: ', 3) + mName + t(') 并自动挂载激活！', 1));
     await fetchModelsList(false);
     await refreshStatus();
     return true;
   } catch (err) {
-    showToast('创建区块失败: ' + err.message, true);
+    showToast(t('创建区块失败: ', 2) + err.message, true);
     return false;
   }
 }
@@ -4076,10 +4708,10 @@ async function editSynapse(lobeId, engramId) {
     x => x.lobe_id === lobeId && Number(x.engram_id) === Number(engramId)
   );
   const curTxt = (syn && (syn.raw_text || syn.preview)) || '';
-  const nextTxt = prompt('修改记忆 #' + engramId + ' 的内容（更新后自动刷新时间戳与索引）：', curTxt);
+  const nextTxt = prompt(t('修改记忆 #', 2) + engramId + t(' 的内容（更新后自动刷新时间戳与索引）：', 1), curTxt);
   if (nextTxt === null) return;
   const clean = nextTxt.trim();
-  if (!clean) { showToast('记忆内容不能为空', true); return; }
+  if (!clean) { showToast(t('记忆内容不能为空'), true); return; }
   try {
     const res = await fetch('/api/lobes/' + encodeURIComponent(lobeId) + '/synapses/' + encodeURIComponent(engramId), {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
@@ -4090,10 +4722,10 @@ async function editSynapse(lobeId, engramId) {
       throw new Error(e.detail || 'HTTP ' + res.status);
     }
     const out = await res.json();
-    showToast('✓ 已更新记忆 #' + engramId + '（最新时间戳：' + (out.updated_time_str || '') + '）');
+    showToast(t('✓ 已更新记忆 #', 2) + engramId + t('（最新时间戳：', 3) + (out.updated_time_str || '') + t('）', 1));
     await refreshStatus();
   } catch (err) {
-    showToast('修改记忆失败: ' + err.message, true);
+    showToast(t('修改记忆失败: ', 2) + err.message, true);
   }
 }
 
@@ -4103,11 +4735,12 @@ function promptCreateLobe(defaultType = 'global') {
   if (inp) inp.value = '';
   const desc = byId('modalNewLobeDesc');
   if (desc) desc.value = '';
+  const projInp = byId('modalNewLobeProject');
+  if (projInp) projInp.value = '';
   updateDescCounter('modalNewLobeDesc', 'modalLobeDescCount');
   const lt = byId('modalLobeType');
   if (lt) lt.value = defaultType === 'normal' ? 'normal' : 'global';
-  const modeSel = byId('modalIndexMode');
-  if (modeSel) modeSel.value = 'hidden_ms';
+  renderIndexModeOptions('modalIndexMode', 'hidden_ms');
   syncPolicyBudgetUI('modalCompilePolicy', 'modalSlotBudget');
   syncIndexModeUI('modalIndexMode', 'modalKvWrap', 'modalModeHint');
   byId('createLobeModal').classList.add('open');
@@ -4129,17 +4762,20 @@ async function submitCreateLobeModal() {
   const ltype = (ltEl && ltEl.value) || 'global';
   const description = (descEl && descEl.value.trim()) || '';
   if (ltype === 'global' && !description) {
-    showToast('创建全局记忆分类时请填写约 200 字简介描述，便于核心路由准确匹配！', true);
+    showToast(t('创建全局记忆分类时请填写约 200 字简介描述，便于核心路由准确匹配！'), true);
     if (descEl && descEl.focus) descEl.focus();
     return;
   }
   btn.disabled = true;
   const origTxt = btn.textContent;
-  btn.textContent = '⏳ 正在加载模型并创建…';
+  btn.textContent = t('⏳ 正在加载模型并创建…');
   try {
+    const projEl = byId('modalNewLobeProject');
+    const projectName = (projEl && projEl.value.trim()) || '';
     const opts = Object.assign(
       readSlotOpts('modalSlotBudget', 'modalCompilePolicy', 'modalIndexMode', 'modalKvBits'),
-      { lobe_type: ltype, description }
+      { lobe_type: ltype, description },
+      projectName ? { project_name: projectName } : {}
     );
     const ok = await createLobeWithModel(name, mSel ? mSel.value : null, opts);
     if (ok) {
@@ -4169,7 +4805,7 @@ function populateModelSelectors() {
   const prevMod = modSel.value;
   modSel.innerHTML = '';
   cachedModels.forEach(m => {
-    const runTag = m.is_loaded ? ' [当前运行]' : '';
+    const runTag = m.is_loaded ? t(' [当前运行]') : '';
     const famTag = m.model_type === 'prism_hadamard_qwen35'
       ? ' [Hadamard 2bit]'
       : (m.family === 'gemma4' ? ' [Gemma4]' : (m.is_moe ? ' [MoE]' : ''));
@@ -4192,34 +4828,34 @@ function renderModelModalList() {
   cachedModels.forEach(m => {
     const boundLobes = lobes.filter(lb => lb.model_path === m.path);
     const boundTxt = boundLobes.length
-      ? '已绑定 ' + boundLobes.length + ' 个区块 (' + boundLobes.map(x => x.name).join('、') + ')'
-      : '暂无绑定区块';
+      ? t('已绑定 ', 2) + boundLobes.length + t(' 个区块 (', 3) + boundLobes.map(x => x.name).join(t('、')) + ')'
+      : t('暂无绑定区块');
     const row = document.createElement('div');
     row.className = 'model-item' + (m.is_loaded ? ' running' : '');
     const archBadge = m.model_type === 'prism_hadamard_qwen35' ? '<span class="tag amber">Hadamard 2-bit</span>' : '';
     const srcBadge = m.source === 'downloaded'
-      ? '<span class="tag cyan">☁️ 下载获取</span>'
+      ? t('<span class="tag cyan">☁️ 下载获取</span>')
       : (m.source === 'custom'
-        ? '<span class="tag violet">手动接入</span>'
-        : (m.family === 'gemma4' ? '<span class="tag green">Gemma 4 原生支持</span>' : '<span class="tag blue">本地已发现</span>'));
+        ? t('<span class="tag violet">手动接入</span>')
+        : (m.family === 'gemma4' ? t('<span class="tag green">Gemma 4 原生支持</span>') : t('<span class="tag blue">本地已发现</span>')));
     row.innerHTML =
       '<div style="min-width:0;flex:1;">' +
         '<div class="row" style="font-weight:700;font-size:13.5px;color:var(--ink);">' +
           '<span>' + escHtml(m.name) + '</span>' + archBadge + srcBadge +
-          (m.is_loaded ? '<span style="font-size:11.5px;color:var(--green);">● 当前独占运行中</span>' : '') +
+          (m.is_loaded ? t('<span style="font-size:11.5px;color:var(--green);">● 当前独占运行中</span>') : '') +
         '</div>' +
         '<div style="font-size:11.5px;color:var(--ink-2);margin-top:3px;">' +
-          escHtml(m.arch_label) + ' · ' + m.num_layers + ' 层 · Hidden ' + m.hidden_size + ' · 权重 ' + m.disk_gb + ' GB · ' + escHtml(boundTxt) +
+          escHtml(tData(m.arch_label)) + ' · ' + m.num_layers + t(' 层 · Hidden ', 3) + m.hidden_size + t(' · 权重 ', 3) + m.disk_gb + ' GB · ' + escHtml(boundTxt) +
         '</div>' +
         '<div style="font-size:11px;color:var(--ink-3);font-family:ui-monospace,monospace;margin-top:2px;word-break:break-all;">' + escHtml(m.path) + '</div>' +
       '</div>' +
       '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
         (m.is_loaded
-          ? '<button class="ok sm" type="button" disabled style="opacity:1;">✓ 当前正在运行</button>'
-          : '<button class="primary sm" type="button" onclick="switchActiveModel(\'' + attrStr(m.model_id) + '\', \'' + attrStr(m.name) + '\')">' + (needsModel ? '⚡ 加载此模型' : '⚡ 切换加载此模型') + '</button>') +
+          ? t('<button class="ok sm" type="button" disabled style="opacity:1;">✓ 当前正在运行</button>')
+          : '<button class="primary sm" type="button" onclick="switchActiveModel(\'' + attrStr(m.model_id) + '\', \'' + attrStr(m.name) + '\')">' + (needsModel ? t('⚡ 加载此模型') : t('⚡ 切换加载此模型')) + '</button>') +
         (m.is_loaded
           ? ''
-          : '<button class="danger" type="button" onclick="removeModelEntry(\'' + attrStr(m.model_id) + '\', \'' + attrStr(m.name) + '\')" title="仅从列表中移除此条目，不会删除硬盘上的权重文件">✕ 从列表移除</button>') +
+          : '<button class="danger" type="button" onclick="removeModelEntry(\'' + attrStr(m.model_id) + '\', \'' + attrStr(m.name) + t('\')" title="仅从列表中移除此条目，不会删除硬盘上的权重文件">✕ 从列表移除</button>', 1)) +
       '</div>';
     box.appendChild(row);
   });
@@ -4234,12 +4870,12 @@ async function fetchModelsList(rescan = false) {
     if (data.needs_model !== undefined) needsModel = !!data.needs_model;
     const loadedMod = cachedModels.find(m => m.is_loaded);
     const topBadge = byId('topActiveModelBadge');
-    if (topBadge) topBadge.textContent = loadedMod ? shortModelTag(loadedMod.name) : '未加载模型';
+    if (topBadge) topBadge.textContent = loadedMod ? shortModelTag(loadedMod.name) : t('未加载模型');
     const railName = byId('railModelName');
-    if (railName) railName.textContent = loadedMod ? shortModelTag(loadedMod.name) : '未加载模型';
+    if (railName) railName.textContent = loadedMod ? shortModelTag(loadedMod.name) : t('未加载模型');
     populateModelSelectors();
     renderModelModalList();
-    if (rescan) setModelModalToast('✓ 磁盘扫描完成，共发现 ' + cachedModels.length + ' 个可用本地 MLX 模型');
+    if (rescan) setModelModalToast(t('✓ 磁盘扫描完成，共发现 ', 2) + cachedModels.length + t(' 个可用本地 MLX 模型', 1));
   } catch (err) {
     console.error('fetchModelsList error:', err);
   }
@@ -4265,7 +4901,7 @@ async function addCustomModel(activateNow) {
   const b2 = byId('addAndSwitchModelBtn');
   const pathVal = inp.value.trim();
   if (!pathVal) {
-    setModelModalToast('⚠️ 请输入本地 MLX 模型目录的绝对路径！', true);
+    setModelModalToast(t('⚠️ 请输入本地 MLX 模型目录的绝对路径！'), true);
     if (inp.focus) inp.focus();
     return;
   }
@@ -4273,27 +4909,27 @@ async function addCustomModel(activateNow) {
   // reload is the honest way to repaint every panel from the live engine.
   const wasEmpty = needsModel;
   b1.disabled = true; b2.disabled = true;
-  setModelModalToast(activateNow ? '⏳ 正在校验模型路径、释放旧显存并热加载新模型…' : '⏳ 正在校验模型目录结构与权重…');
+  setModelModalToast(activateNow ? t('⏳ 正在校验模型路径、释放旧显存并热加载新模型…') : t('⏳ 正在校验模型目录结构与权重…'));
   try {
     const res = await fetch('/api/models/add', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: pathVal, activate: !!activateNow }),
     });
-    const out = await res.json().catch(() => ({ detail: '请求失败' }));
+    const out = await res.json().catch(() => ({ detail: t('请求失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     inp.value = '';
     if (wasEmpty && out.switch_result) {
-      setModelModalToast('✓ 已加载【' + out.model.name + '】，正在进入工作台…');
+      setModelModalToast(t('✓ 已加载【', 2) + out.model.name + t('】，正在进入工作台…', 1));
       setTimeout(() => location.reload(), 500);
       return;
     }
     await fetchModelsList(false);
     await refreshStatus();
     if (activateNow && out.switch_result) {
-      setModelModalToast('✓ 已接入并切换运行【' + out.model.name + '】(' + out.switch_result.load_seconds + 's · 活跃显存 ' + out.switch_result.active_metal_gb + 'G)');
-      showToast('✓ 已加载并切换至新模型【' + out.model.name + '】');
+      setModelModalToast(t('✓ 已接入并切换运行【', 2) + out.model.name + t('】(', 3) + out.switch_result.load_seconds + t('s · 活跃显存 ', 3) + out.switch_result.active_metal_gb + 'G)');
+      showToast(t('✓ 已加载并切换至新模型【', 2) + out.model.name + t('】', 1));
     } else {
-      setModelModalToast('✓ 已成功校验并加入模型【' + out.model.name + '】(' + out.model.arch_label + ', ' + out.model.disk_gb + 'GB)');
+      setModelModalToast(t('✓ 已成功校验并加入模型【', 2) + out.model.name + t('】(', 3) + tData(out.model.arch_label) + ', ' + out.model.disk_gb + 'GB)');
     }
   } catch (err) {
     setModelModalToast('❌ ' + err.message, true);
@@ -4303,17 +4939,17 @@ async function addCustomModel(activateNow) {
 }
 
 async function removeModelEntry(modelId, modelName) {
-  if (!confirm('仅从模型列表中移除「' + modelName + '」？\n\n硬盘上的权重文件不会被删除；若该目录仍位于自动扫描路径下，重新扫描时会再次出现。')) return;
+  if (!confirm(t('仅从模型列表中移除「', 2) + modelName + t('」？\n\n硬盘上的权重文件不会被删除；若该目录仍位于自动扫描路径下，重新扫描时会再次出现。', 1))) return;
   try {
     const res = await fetch('/api/models/remove', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model_id: modelId }),
     });
-    const out = await res.json().catch(() => ({ detail: '移除失败' }));
+    const out = await res.json().catch(() => ({ detail: t('移除失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     await fetchModelsList(false);
     renderModelModalList();
-    setModelModalToast('✓ 已从列表移除【' + modelName + '】（硬盘文件未删除）');
+    setModelModalToast(t('✓ 已从列表移除【', 2) + modelName + t('】（硬盘文件未删除）', 1));
   } catch (err) {
     setModelModalToast('❌ ' + err.message, true);
   }
@@ -4322,28 +4958,28 @@ async function removeModelEntry(modelId, modelName) {
 async function switchActiveModel(modelId, modelName) {
   const wasEmpty = needsModel;
   setModelModalToast(wasEmpty
-    ? '⏳ 正在加载【' + modelName + '】（请稍候 3~15 秒）…'
-    : '⏳ 正在安全卸载当前模型 → 加载【' + modelName + '】（请稍候 3~15 秒，单模型独占显存）…');
-  showToast('🔄 正在' + (wasEmpty ? '加载' : '切换') + '底座模型至【' + modelName + '】…');
+    ? t('⏳ 正在加载【', 2) + modelName + t('】（请稍候 3~15 秒）…', 1)
+    : t('⏳ 正在安全卸载当前模型 → 加载【', 2) + modelName + t('】（请稍候 3~15 秒，单模型独占显存）…', 1));
+  showToast(t('🔄 正在', 2) + (wasEmpty ? t('加载') : t('切换')) + t('底座模型至【', 3) + modelName + t('】…', 1));
   try {
     const res = await fetch('/api/models/switch', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model_id: modelId }),
     });
-    const out = await res.json().catch(() => ({ detail: '切换失败' }));
+    const out = await res.json().catch(() => ({ detail: t('切换失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     if (wasEmpty) {
-      setModelModalToast('✓ 已加载【' + out.model_name + '】(' + out.load_seconds + 's)，正在进入工作台…');
+      setModelModalToast(t('✓ 已加载【', 2) + out.model_name + t('】(', 3) + out.load_seconds + t('s)，正在进入工作台…', 1));
       setTimeout(() => location.reload(), 500);
       return;
     }
     await fetchModelsList(false);
     await refreshStatus();
-    setModelModalToast('✓ 已切换至【' + out.model_name + '】(卸载底值 ' + (out.freed_floor_gb || 0) + 'G → 当前显存 ' + out.active_metal_gb + 'G，耗时 ' + out.load_seconds + 's)');
-    showToast('✓ 已独占加载模型【' + out.model_name + '】(显存 ' + out.active_metal_gb + 'G)');
+    setModelModalToast(t('✓ 已切换至【', 2) + out.model_name + t('】(卸载底值 ', 3) + (out.freed_floor_gb || 0) + t('G → 当前显存 ', 3) + out.active_metal_gb + t('G，耗时 ', 3) + out.load_seconds + 's)');
+    showToast(t('✓ 已独占加载模型【', 2) + out.model_name + t('】(显存 ', 3) + out.active_metal_gb + 'G)');
   } catch (err) {
-    setModelModalToast('❌ 切换失败: ' + err.message, true);
-    showToast('切换模型失败: ' + err.message, true);
+    setModelModalToast(t('❌ 切换失败: ', 2) + err.message, true);
+    showToast(t('切换模型失败: ', 2) + err.message, true);
   }
 }
 
@@ -4406,16 +5042,16 @@ function dlAutoActivateOn() {
 function fmtEta(sec) {
   const s = Math.max(0, Math.round(sec || 0));
   if (!s) return '';
-  if (s < 60) return '约 ' + s + ' 秒';
-  if (s < 3600) return '约 ' + Math.round(s / 60) + ' 分钟';
-  return '约 ' + (s / 3600).toFixed(1) + ' 小时';
+  if (s < 60) return t('约 ', 2) + s + t(' 秒', 1);
+  if (s < 3600) return t('约 ', 2) + Math.round(s / 60) + t(' 分钟', 1);
+  return t('约 ', 2) + (s / 3600).toFixed(1) + t(' 小时', 1);
 }
 
 function onDownloadChannelChange() {
   const chans = (dlCatalog && dlCatalog.channels) || [];
   const cur = chans.find(c => c.channel_id === dlChannelId());
   const hint = byId('dlChannelHint');
-  if (hint) hint.textContent = cur ? (cur.note + ' · ' + cur.endpoint) : '';
+  if (hint) hint.textContent = cur ? (tData(cur.note) + ' · ' + cur.endpoint) : '';
   const row = byId('dlCustomEndpointRow');
   if (row) row.style.display = 'flex';
   const res = byId('dlSearchResults');
@@ -4434,17 +5070,17 @@ function onDownloadRootChange() {
   const hint = byId('dlRootHint');
   if (!hint) return;
   if (isCustom) {
-    hint.textContent = '自定义目录下载完成后会被长期登记在模型列表中，无需位于自动扫描路径下。';
+    hint.textContent = t('自定义目录下载完成后会被长期登记在模型列表中，无需位于自动扫描路径下。');
     return;
   }
   const r = roots.find(x => x.path === val);
   hint.textContent = r
-    ? ('剩余可用空间 ' + r.free_gb + ' GB' + (r.writable ? '' : ' · ⚠️ 无写入权限'))
+    ? (t('剩余可用空间 ', 2) + r.free_gb + ' GB' + (r.writable ? '' : t(' · ⚠️ 无写入权限')))
     : '';
 }
 
 async function fetchDownloadCatalog(showSpinner) {
-  if (showSpinner) setModelModalToast('⏳ 正在载入可下载模型清单与下载渠道…');
+  if (showSpinner) setModelModalToast(t('⏳ 正在载入可下载模型清单与下载渠道…'));
   try {
     const res = await fetch('/api/models/catalog');
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -4455,7 +5091,7 @@ async function fetchDownloadCatalog(showSpinner) {
     if (showSpinner) setModelModalToast('');
     ensureDownloadPolling();
   } catch (err) {
-    setModelModalToast('❌ 载入下载清单失败: ' + err.message, true);
+    setModelModalToast(t('❌ 载入下载清单失败: ', 2) + err.message, true);
   }
 }
 
@@ -4464,19 +5100,19 @@ function renderDownloadChannels() {
   const csel = byId('dlChannelSelect');
   if (csel && !csel.options.length) {
     (dlCatalog.channels || []).forEach(c => {
-      csel.add(new Option(c.label, c.channel_id));
+      csel.add(new Option(tData(c.label), c.channel_id));
     });
   }
   const rsel = byId('dlRootSelect');
   if (rsel && !rsel.options.length) {
     (dlCatalog.dest_roots || []).forEach(r => {
-      const label = (r.is_default ? '★ ' : '') + r.path + ' (' + r.free_gb + ' GB 可用)'
-        + (r.writable ? '' : ' · 只读');
+      const label = (r.is_default ? '★ ' : '') + r.path + ' (' + r.free_gb + t(' GB 可用)', 3)
+        + (r.writable ? '' : t(' · 只读'));
       const opt = new Option(label, r.path);
       opt.disabled = !r.writable;
       rsel.add(opt);
     });
-    rsel.add(new Option('＋ 自定义目录…', '__custom__'));
+    rsel.add(new Option(t('＋ 自定义目录…'), '__custom__'));
     if (dlCatalog.default_dest_root) rsel.value = dlCatalog.default_dest_root;
   }
   onDownloadChannelChange();
@@ -4493,22 +5129,22 @@ function renderDownloadCatalog() {
   if (cnt) cnt.textContent = String(entries.length);
 
   if (filterBox && !filterBox.children.length) {
-    const groups = [{ family: 'all', label: '全部' }]
+    const groups = [{ family: 'all', label: t('全部') }]
       .concat(dlCatalog.family_groups || [])
-      .concat([{ family: 'rec', label: '⭐ 推荐' }]);
+      .concat([{ family: 'rec', label: t('⭐ 推荐') }]);
     groups.forEach(g => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'chip-f' + (g.family === dlFamilyPick ? ' on' : '');
-      b.textContent = g.label;
+      b.textContent = tData(g.label);
       b.onclick = () => { dlFamilyPick = g.family; renderDownloadCatalog(); };
       filterBox.appendChild(b);
     });
   }
   if (filterBox) {
-    const labels = [{ family: 'all', label: '全部' }]
+    const labels = [{ family: 'all', label: t('全部') }]
       .concat(dlCatalog.family_groups || [])
-      .concat([{ family: 'rec', label: '⭐ 推荐' }]);
+      .concat([{ family: 'rec', label: t('⭐ 推荐') }]);
     Array.prototype.forEach.call(filterBox.children, (b, i) => {
       if (labels[i]) b.className = 'chip-f' + (labels[i].family === dlFamilyPick ? ' on' : '');
     });
@@ -4525,35 +5161,35 @@ function renderDownloadCatalog() {
     const row = document.createElement('div');
     row.className = 'dl-item' + (e.installed ? ' installed' : (e.recommended ? ' rec' : ''));
     const badges =
-      (e.recommended ? '<span class="tag violet">⭐ 推荐</span>' : '') +
+      (e.recommended ? t('<span class="tag violet">⭐ 推荐</span>') : '') +
       (e.model_type === 'prism_hadamard_qwen35' ? '<span class="tag amber">Hadamard 2-bit</span>' : '') +
-      (e.is_moe ? '<span class="tag cyan">MoE · ' + e.num_experts + ' 专家</span>' : '') +
+      (e.is_moe ? '<span class="tag cyan">MoE · ' + e.num_experts + t(' 专家</span>', 1) : '') +
       '<span class="tag blue">' + e.bits + '-bit</span>';
     row.innerHTML =
       '<div style="min-width:0;flex:1;">' +
         '<div class="row" style="font-weight:700;font-size:13.5px;color:var(--ink);">' +
           '<span>' + escHtml(e.name) + '</span>' + badges +
-          (e.installed ? '<span style="font-size:11.5px;color:var(--green);">● 本地已存在</span>' : '') +
+          (e.installed ? t('<span style="font-size:11.5px;color:var(--green);">● 本地已存在</span>') : '') +
         '</div>' +
         '<div style="font-size:11.5px;color:var(--ink-2);margin-top:3px;">' +
-          escHtml(e.arch_label) + ' · ' + e.num_layers + ' 层 · Hidden ' + e.hidden_size +
-          ' · 下载体积 ' + e.size_gb + ' GB' +
+          escHtml(tData(e.arch_label)) + ' · ' + e.num_layers + t(' 层 · Hidden ', 3) + e.hidden_size +
+          t(' · 下载体积 ', 3) + e.size_gb + ' GB' +
         '</div>' +
-        (e.note ? '<div style="font-size:11.5px;color:var(--ink-3);margin-top:2px;">' + escHtml(e.note) + '</div>' : '') +
+        (e.note ? '<div style="font-size:11.5px;color:var(--ink-3);margin-top:2px;">' + escHtml(tData(e.note)) + '</div>' : '') +
         '<div style="font-size:11px;color:var(--ink-3);font-family:ui-monospace,monospace;margin-top:2px;word-break:break-all;">' +
           escHtml(e.installed ? e.installed_path : e.repo_id) +
         '</div>' +
       '</div>' +
       '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
         (e.installed
-          ? '<button class="ok sm" type="button" onclick="switchModelTab(\'local\')">✓ 已在本地列表</button>'
-          : '<button class="primary sm" type="button" onclick="startCatalogDownload(\'' + attrStr(e.catalog_id) + '\', \'' + attrStr(e.name) + '\', ' + e.size_gb + ')">⬇️ 下载 ' + e.size_gb + ' GB</button>'
-            + '<button class="secondary sm" type="button" onclick="fillRepoInput(\'' + attrStr(e.repo_id) + '\')">📋 填入仓库 ID</button>') +
+          ? t('<button class="ok sm" type="button" onclick="switchModelTab(\'local\')">✓ 已在本地列表</button>')
+          : '<button class="primary sm" type="button" onclick="startCatalogDownload(\'' + attrStr(e.catalog_id) + '\', \'' + attrStr(e.name) + '\', ' + e.size_gb + t(')">⬇️ 下载 ', 3) + e.size_gb + ' GB</button>'
+            + '<button class="secondary sm" type="button" onclick="fillRepoInput(\'' + attrStr(e.repo_id) + t('\')">📋 填入仓库 ID</button>', 1)) +
       '</div>';
     box.appendChild(row);
   });
   if (!shown.length) {
-    box.innerHTML = '<div class="hint" style="padding:10px;">该分类下暂无条目。</div>';
+    box.innerHTML = t('<div class="hint" style="padding:10px;">该分类下暂无条目。</div>');
   }
 }
 
@@ -4566,24 +5202,24 @@ async function searchRemoteModels() {
   const inp = byId('dlRepoInput');
   const q = ((inp && inp.value) || '').trim();
   const box = byId('dlSearchResults');
-  if (!q) { setModelModalToast('⚠️ 请先输入要搜索的关键词或仓库 ID。', true); return; }
+  if (!q) { setModelModalToast(t('⚠️ 请先输入要搜索的关键词或仓库 ID。'), true); return; }
   const btn = byId('dlSearchBtn');
   if (btn) btn.disabled = true;
-  setModelModalToast('⏳ 正在搜索该渠道上的 MLX 模型…');
+  setModelModalToast(t('⏳ 正在搜索该渠道上的 MLX 模型…'));
   try {
     let url = '/api/models/download/search?q=' + encodeURIComponent(q)
       + '&channel=' + encodeURIComponent(dlChannelId());
     const ep = dlEndpointOverride();
     if (ep) url += '&endpoint=' + encodeURIComponent(ep);
     const res = await fetch(url);
-    const out = await res.json().catch(() => ({ detail: '搜索失败' }));
+    const out = await res.json().catch(() => ({ detail: t('搜索失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     const rows = out.results || [];
     if (box) {
       box.style.display = 'flex';
       box.innerHTML = rows.length
         ? ''
-        : '<div class="hint" style="padding:8px;">该渠道没有匹配结果，可换一个渠道或直接填完整仓库 ID。</div>';
+        : t('<div class="hint" style="padding:8px;">该渠道没有匹配结果，可换一个渠道或直接填完整仓库 ID。</div>');
       rows.forEach(r => {
         const item = document.createElement('div');
         item.className = 'dl-item';
@@ -4591,21 +5227,21 @@ async function searchRemoteModels() {
           '<div style="min-width:0;flex:1;">' +
             '<div style="font-size:12.5px;font-weight:700;color:var(--ink);word-break:break-all;">' + escHtml(r.repo_id) + '</div>' +
             '<div style="font-size:11.5px;color:var(--ink-3);margin-top:2px;">' +
-              '⬇️ ' + (r.downloads || 0) + ' 次下载 · ♥ ' + (r.likes || 0) +
+              '⬇️ ' + (r.downloads || 0) + t(' 次下载 · ♥ ', 3) + (r.likes || 0) +
               (r.model_type ? ' · model_type ' + escHtml(r.model_type) : '') +
               (r.mlx ? ' · <span style="color:var(--green);">MLX</span>' : '') +
             '</div>' +
           '</div>' +
           '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
-            '<button class="primary sm" type="button" onclick="startRepoDownloadFor(\'' + attrStr(r.repo_id) + '\')">⬇️ 下载</button>' +
-            '<button class="secondary sm" type="button" onclick="fillRepoInput(\'' + attrStr(r.repo_id) + '\')">📋 填入</button>' +
+            '<button class="primary sm" type="button" onclick="startRepoDownloadFor(\'' + attrStr(r.repo_id) + t('\')">⬇️ 下载</button>', 3) +
+            '<button class="secondary sm" type="button" onclick="fillRepoInput(\'' + attrStr(r.repo_id) + t('\')">📋 填入</button>', 3) +
           '</div>';
         box.appendChild(item);
       });
     }
-    setModelModalToast('✓ 搜索完成，共 ' + rows.length + ' 个结果（来自 ' + out.channel + '）');
+    setModelModalToast(t('✓ 搜索完成，共 ', 2) + rows.length + t(' 个结果（来自 ', 3) + out.channel + t('）', 1));
   } catch (err) {
-    setModelModalToast('❌ 搜索失败: ' + err.message, true);
+    setModelModalToast(t('❌ 搜索失败: ', 2) + err.message, true);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -4614,11 +5250,11 @@ async function searchRemoteModels() {
 async function probeRemoteModel() {
   const inp = byId('dlRepoInput');
   const repo = ((inp && inp.value) || '').trim();
-  if (!repo) { setModelModalToast('⚠️ 请先填写仓库 ID。', true); return; }
+  if (!repo) { setModelModalToast(t('⚠️ 请先填写仓库 ID。'), true); return; }
   const btn = byId('dlProbeBtn');
   const info = byId('dlProbeInfo');
   if (btn) btn.disabled = true;
-  setModelModalToast('⏳ 正在预读远端 config.json 与文件清单…');
+  setModelModalToast(t('⏳ 正在预读远端 config.json 与文件清单…'));
   try {
     const res = await fetch('/api/models/download/probe', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -4626,53 +5262,53 @@ async function probeRemoteModel() {
         repo_id: repo, channel: dlChannelId(), endpoint: dlEndpointOverride() || null,
       }),
     });
-    const out = await res.json().catch(() => ({ detail: '校验失败' }));
+    const out = await res.json().catch(() => ({ detail: t('校验失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     const pb = out.probe || {};
     if (info) {
       info.style.display = 'block';
       info.innerHTML =
-        '✅ <b>' + escHtml(pb.repo_id) + '</b> 可用：model_type <code>' + escHtml(pb.model_type || '未知') + '</code>' +
-        ' · ' + (pb.num_layers || 0) + ' 层 · Hidden ' + (pb.hidden_size || 0) +
-        ' · ' + (pb.file_count || 0) + ' 个文件 / ' + (pb.size_gb || 0) + ' GB' +
-        (pb.subfolder ? ' · 子目录 <code>' + escHtml(pb.subfolder) + '</code>' : '') +
+        '✅ <b>' + escHtml(pb.repo_id) + t('</b> 可用：model_type <code>', 3) + escHtml(pb.model_type || t('未知')) + '</code>' +
+        ' · ' + (pb.num_layers || 0) + t(' 层 · Hidden ', 3) + (pb.hidden_size || 0) +
+        ' · ' + (pb.file_count || 0) + t(' 个文件 / ', 3) + (pb.size_gb || 0) + ' GB' +
+        (pb.subfolder ? t(' · 子目录 <code>', 2) + escHtml(pb.subfolder) + '</code>' : '') +
         ((pb.warnings || []).length
-          ? '<br /><span style="color:var(--amber);">⚠️ ' + (pb.warnings || []).map(escHtml).join('；') + '</span>'
+          ? '<br /><span style="color:var(--amber);">⚠️ ' + (pb.warnings || []).map(escHtml).join(t('；')) + '</span>'
           : '');
     }
-    setModelModalToast('✓ 仓库校验通过，可以开始下载');
+    setModelModalToast(t('✓ 仓库校验通过，可以开始下载'));
   } catch (err) {
     if (info) { info.style.display = 'block'; info.innerHTML = '<span style="color:var(--red);">❌ ' + escHtml(err.message) + '</span>'; }
-    setModelModalToast('❌ 校验失败: ' + err.message, true);
+    setModelModalToast(t('❌ 校验失败: ', 2) + err.message, true);
   } finally {
     if (btn) btn.disabled = false;
   }
 }
 
 async function startDownload(body, label) {
-  setModelModalToast('⏳ 正在创建下载任务【' + label + '】…');
+  setModelModalToast(t('⏳ 正在创建下载任务【', 2) + label + t('】…', 1));
   try {
     const res = await fetch('/api/models/download', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    const out = await res.json().catch(() => ({ detail: '创建下载任务失败' }));
+    const out = await res.json().catch(() => ({ detail: t('创建下载任务失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
-    setModelModalToast('✓ 已开始下载【' + label + '】，可在上方任务列表查看进度');
-    showToast('⬇️ 已开始下载模型【' + label + '】');
+    setModelModalToast(t('✓ 已开始下载【', 2) + label + t('】，可在上方任务列表查看进度', 1));
+    showToast(t('⬇️ 已开始下载模型【', 2) + label + t('】', 1));
     await fetchDownloadJobs();
     ensureDownloadPolling();
     return true;
   } catch (err) {
     setModelModalToast('❌ ' + err.message, true);
-    showToast('下载失败: ' + err.message, true);
+    showToast(t('下载失败: ', 2) + err.message, true);
     return false;
   }
 }
 
 function startCatalogDownload(catalogId, name, sizeGb) {
-  if (!confirm('开始下载「' + name + '」？\n\n预计下载体积约 ' + sizeGb + ' GB，将保存到：\n'
-    + (dlDestRoot() || '(默认目录)') + '\n\n下载过程中可随时停止并续传，已配置好的本地模型不会受到任何影响。')) return;
+  if (!confirm(t('开始下载「', 2) + name + t('」？\n\n预计下载体积约 ', 3) + sizeGb + t(' GB，将保存到：\n', 3)
+    + (dlDestRoot() || t('(默认目录)')) + t('\n\n下载过程中可随时停止并续传，已配置好的本地模型不会受到任何影响。', 1))) return;
   startDownload({
     catalog_id: catalogId,
     channel: dlChannelId(),
@@ -4683,8 +5319,8 @@ function startCatalogDownload(catalogId, name, sizeGb) {
 }
 
 function startRepoDownloadFor(repoId) {
-  if (!confirm('开始从 ' + dlChannelId() + ' 渠道下载仓库「' + repoId + '」？\n\n'
-    + '只会拉取 MLX 可加载文件，保存到：\n' + (dlDestRoot() || '(默认目录)'))) return;
+  if (!confirm(t('开始从 ', 2) + dlChannelId() + t(' 渠道下载仓库「', 3) + repoId + t('」？\n\n', 3)
+    + t('只会拉取 MLX 可加载文件，保存到：\n', 3) + (dlDestRoot() || t('(默认目录)')))) return;
   startDownload({
     repo_id: repoId,
     channel: dlChannelId(),
@@ -4697,13 +5333,13 @@ function startRepoDownloadFor(repoId) {
 function startRepoDownload() {
   const inp = byId('dlRepoInput');
   const repo = ((inp && inp.value) || '').trim();
-  if (!repo) { setModelModalToast('⚠️ 请先填写仓库 ID，或从下方清单中直接选择。', true); return; }
+  if (!repo) { setModelModalToast(t('⚠️ 请先填写仓库 ID，或从下方清单中直接选择。'), true); return; }
   startRepoDownloadFor(repo);
 }
 
 function resumeDownload(repoId, channelId, destRoot, name) {
   if (!repoId) {
-    setModelModalToast('⚠️ 该暂存目录缺少仓库信息，无法自动续传，请重新发起下载。', true);
+    setModelModalToast(t('⚠️ 该暂存目录缺少仓库信息，无法自动续传，请重新发起下载。'), true);
     return;
   }
   const sel = byId('dlChannelSelect');
@@ -4719,16 +5355,16 @@ function resumeDownload(repoId, channelId, destRoot, name) {
 }
 
 async function discardStaging(stagePath, name) {
-  if (!confirm('删除「' + name + '」的未完成下载分片？\n\n' + stagePath
-    + '\n\n只会删除这个暂存目录，不会触碰任何已配置好的模型权重。')) return;
+  if (!confirm(t('删除「', 2) + name + t('」的未完成下载分片？\n\n', 3) + stagePath
+    + t('\n\n只会删除这个暂存目录，不会触碰任何已配置好的模型权重。', 1))) return;
   try {
     const res = await fetch('/api/models/download/discard', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stage_path: stagePath }),
     });
-    const out = await res.json().catch(() => ({ detail: '清理失败' }));
+    const out = await res.json().catch(() => ({ detail: t('清理失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
-    setModelModalToast('✓ 已清理未完成下载分片：' + name);
+    setModelModalToast(t('✓ 已清理未完成下载分片：', 2) + name);
     await fetchDownloadJobs();
   } catch (err) {
     setModelModalToast('❌ ' + err.message, true);
@@ -4736,15 +5372,15 @@ async function discardStaging(stagePath, name) {
 }
 
 async function cancelDownloadJob(jobId, name) {
-  if (!confirm('停止下载「' + name + '」？\n\n已下载的分片会保留在暂存区，之后可以继续下载。')) return;
+  if (!confirm(t('停止下载「', 2) + name + t('」？\n\n已下载的分片会保留在暂存区，之后可以继续下载。', 1))) return;
   try {
     const res = await fetch('/api/models/download/cancel', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ job_id: jobId }),
     });
-    const out = await res.json().catch(() => ({ detail: '停止失败' }));
+    const out = await res.json().catch(() => ({ detail: t('停止失败') }));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
-    setModelModalToast('⏹ 已请求停止下载【' + name + '】');
+    setModelModalToast(t('⏹ 已请求停止下载【', 2) + name + t('】', 1));
     await fetchDownloadJobs();
   } catch (err) {
     setModelModalToast('❌ ' + err.message, true);
@@ -4755,7 +5391,7 @@ async function clearFinishedDownloads() {
   try {
     const res = await fetch('/api/models/download/clear', { method: 'POST' });
     const out = await res.json().catch(() => ({}));
-    setModelModalToast('🧹 已清除 ' + (out.cleared || 0) + ' 条已结束的下载记录');
+    setModelModalToast(t('🧹 已清除 ', 2) + (out.cleared || 0) + t(' 条已结束的下载记录', 1));
     await fetchDownloadJobs();
   } catch (err) {
     setModelModalToast('❌ ' + err.message, true);
@@ -4770,7 +5406,7 @@ function renderDownloadJobs(jobs, resumable) {
   const running = rows.filter(j => !j.terminal).length;
   if (badge) {
     badge.style.display = running ? 'inline-block' : 'none';
-    badge.textContent = running + ' 个进行中';
+    badge.textContent = running + t(' 个进行中', 1);
   }
   if (wrap) wrap.style.display = rows.length ? 'flex' : 'none';
   if (list) {
@@ -4780,18 +5416,18 @@ function renderDownloadJobs(jobs, resumable) {
       const cls = j.status === 'error' ? ' err' : (j.status === 'done' ? ' ok' : (j.terminal ? ' idle' : ''));
       card.className = 'dl-job' + cls;
       const statusTxt = {
-        queued: '排队中', probing: '读取文件清单', downloading: '下载中',
-        installing: '校验并装入', done: '已完成', error: '失败', cancelled: '已停止',
+        queued: t('排队中'), probing: t('读取文件清单'), downloading: t('下载中'),
+        installing: t('校验并装入'), done: t('已完成'), error: t('失败'), cancelled: t('已停止'),
       }[j.status] || j.status;
       const speed = j.status === 'downloading' && j.speed_mbps > 0
-        ? ' · ' + j.speed_mbps + ' MB/s' + (j.eta_seconds ? ' · 剩余 ' + fmtEta(j.eta_seconds) : '')
+        ? ' · ' + j.speed_mbps + ' MB/s' + (j.eta_seconds ? t(' · 剩余 ', 2) + fmtEta(j.eta_seconds) : '')
         : '';
       card.innerHTML =
         '<div class="row" style="justify-content:space-between;">' +
           '<div style="min-width:0;flex:1;">' +
             '<div style="font-size:13px;font-weight:700;color:var(--ink);word-break:break-all;">' +
               escHtml(j.name) + ' <span class="tag blue">' + escHtml(statusTxt) + '</span>' +
-              (j.activate ? '<span class="tag violet">完成后自动加载</span>' : '') +
+              (j.activate ? t('<span class="tag violet">完成后自动加载</span>') : '') +
             '</div>' +
             '<div style="font-size:11.5px;color:var(--ink-3);margin-top:2px;word-break:break-all;">' +
               escHtml(j.repo_id) + ' ← ' + escHtml(j.channel_label) +
@@ -4800,23 +5436,23 @@ function renderDownloadJobs(jobs, resumable) {
           '<div class="row">' +
             (j.terminal
               ? ''
-              : '<button class="danger" type="button" onclick="cancelDownloadJob(\'' + attrStr(j.job_id) + '\', \'' + attrStr(j.name) + '\')">⏹ 停止</button>') +
+              : '<button class="danger" type="button" onclick="cancelDownloadJob(\'' + attrStr(j.job_id) + '\', \'' + attrStr(j.name) + t('\')">⏹ 停止</button>', 1)) +
             (j.status === 'done' && j.model_id
-              ? '<button class="primary sm" type="button" onclick="switchActiveModel(\'' + attrStr(j.model_id) + '\', \'' + attrStr(j.name) + '\')">⚡ 独占加载</button>'
+              ? '<button class="primary sm" type="button" onclick="switchActiveModel(\'' + attrStr(j.model_id) + '\', \'' + attrStr(j.name) + t('\')">⚡ 独占加载</button>', 1)
               : '') +
             (j.status === 'cancelled' || j.status === 'error'
-              ? '<button class="secondary sm" type="button" onclick="resumeDownload(\'' + attrStr(j.repo_id) + '\', \'' + attrStr(j.channel_id) + '\', \'' + attrStr(j.dest_root) + '\', \'' + attrStr(j.name) + '\')">▶️ 续传</button>'
+              ? '<button class="secondary sm" type="button" onclick="resumeDownload(\'' + attrStr(j.repo_id) + '\', \'' + attrStr(j.channel_id) + '\', \'' + attrStr(j.dest_root) + '\', \'' + attrStr(j.name) + t('\')">▶️ 续传</button>', 1)
               : '') +
           '</div>' +
         '</div>' +
         '<div class="prog-track"><div class="prog-fill' + (j.status === 'done' ? '' : ' violet') + '" style="width:' + j.percent + '%;"></div></div>' +
         '<div class="prog-text">' +
-          j.percent + '% · ' + j.done_gb + ' / ' + j.total_gb + ' GB · 文件 ' + j.files_done + '/' + j.files_total + speed +
+          j.percent + '% · ' + j.done_gb + ' / ' + j.total_gb + t(' GB · 文件 ', 3) + j.files_done + '/' + j.files_total + speed +
           (j.current_file ? ' · ' + escHtml(j.current_file) : '') +
         '</div>' +
         (j.error ? '<div style="font-size:11.5px;color:var(--red);word-break:break-all;">❌ ' + escHtml(j.error) + '</div>' : '') +
         (j.message ? '<div style="font-size:11.5px;color:var(--ink-2);">' + escHtml(j.message) + '</div>' : '') +
-        ((j.warnings || []).length ? '<div style="font-size:11.5px;color:var(--amber);">⚠️ ' + (j.warnings || []).map(escHtml).join('；') + '</div>' : '') +
+        ((j.warnings || []).length ? '<div style="font-size:11.5px;color:var(--amber);">⚠️ ' + (j.warnings || []).map(escHtml).join(t('；')) + '</div>' : '') +
         '<div style="font-size:11px;color:var(--ink-3);font-family:ui-monospace,monospace;word-break:break-all;">' + escHtml(j.dest_path) + '</div>';
       list.appendChild(card);
     });
@@ -4835,13 +5471,13 @@ function renderDownloadJobs(jobs, resumable) {
         '<div style="min-width:0;flex:1;">' +
           '<div style="font-size:12.5px;font-weight:700;color:var(--ink);">' + escHtml(r.name) + '</div>' +
           '<div style="font-size:11.5px;color:var(--ink-3);margin-top:2px;word-break:break-all;">' +
-            escHtml(r.repo_id || '(仓库未知)') + ' · 已下载 ' + r.done_gb + ' / ' + r.total_gb + ' GB (' + r.percent + '%)' +
+            escHtml(r.repo_id || t('(仓库未知)')) + t(' · 已下载 ', 3) + r.done_gb + ' / ' + r.total_gb + ' GB (' + r.percent + '%)' +
           '</div>' +
           '<div style="font-size:11px;color:var(--ink-3);font-family:ui-monospace,monospace;margin-top:2px;word-break:break-all;">' + escHtml(r.stage_path) + '</div>' +
         '</div>' +
         '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
-          '<button class="primary sm" type="button" onclick="resumeDownload(\'' + attrStr(r.repo_id) + '\', \'' + attrStr(r.channel_id) + '\', \'' + attrStr(r.dest_root) + '\', \'' + attrStr(r.name) + '\')">▶️ 继续下载</button>' +
-          '<button class="danger" type="button" onclick="discardStaging(\'' + attrStr(r.stage_path) + '\', \'' + attrStr(r.name) + '\')">🗑 删除分片</button>' +
+          '<button class="primary sm" type="button" onclick="resumeDownload(\'' + attrStr(r.repo_id) + '\', \'' + attrStr(r.channel_id) + '\', \'' + attrStr(r.dest_root) + '\', \'' + attrStr(r.name) + t('\')">▶️ 继续下载</button>', 3) +
+          '<button class="danger" type="button" onclick="discardStaging(\'' + attrStr(r.stage_path) + '\', \'' + attrStr(r.name) + t('\')">🗑 删除分片</button>', 3) +
         '</div>';
       rList.appendChild(card);
     });
@@ -4854,16 +5490,16 @@ function renderDownloadJobs(jobs, resumable) {
     dlSeenTerminal[j.job_id] = true;
     fetchModelsList(false);
     if (j.activate && j.model_id) {
-      showToast('✓ 下载完成，正在独占加载【' + j.name + '】…');
+      showToast(t('✓ 下载完成，正在独占加载【', 2) + j.name + t('】…', 1));
       switchActiveModel(j.model_id, j.name);
     } else {
-      showToast('✓ 模型【' + j.name + '】下载完成，已加入本地模型列表');
+      showToast(t('✓ 模型【', 2) + j.name + t('】下载完成，已加入本地模型列表', 1));
     }
   });
   rows.forEach(j => {
     if (j.status === 'error' && !dlSeenTerminal[j.job_id]) {
       dlSeenTerminal[j.job_id] = true;
-      showToast('下载失败【' + j.name + '】: ' + j.error, true);
+      showToast(t('下载失败【', 2) + j.name + t('】: ', 3) + j.error, true);
     }
   });
 }
@@ -4897,31 +5533,31 @@ function ensureDownloadPolling() {
    13. Memory deletion
    ===================================================================== */
 async function deleteLobe(lobeId, lobeName, count) {
-  if (!confirm('确认彻底删除分类区块「' + lobeName + '」及其内部的全部 ' + count + ' 条记忆吗？\n\n此操作将从磁盘与神经网络中物理擦除该区块下的所有突触张量，不可恢复！')) return;
-  showToast('正在物理删除区块「' + lobeName + '」及其全部记忆…');
+  if (!confirm(t('确认彻底删除分类区块「', 2) + lobeName + t('」及其内部的全部 ', 3) + count + t(' 条记忆吗？\n\n此操作将从磁盘与神经网络中物理擦除该区块下的所有突触张量，不可恢复！', 1))) return;
+  showToast(t('正在物理删除区块「', 2) + lobeName + t('」及其全部记忆…', 1));
   try {
     const res = await fetch('/api/lobes/' + encodeURIComponent(lobeId), { method: 'DELETE' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const out = await res.json();
     const sel = byId('viewLobeFilter');
     if (sel && sel.value === lobeId) sel.value = 'all_active';
-    showToast('🗑️ 已彻底删除区块「' + out.deleted_lobe_name + '」及所属 ' + out.deleted_memories_count + ' 条记忆 (释放 ' + out.freed_disk_mb + ' MB)');
+    showToast(t('🗑️ 已彻底删除区块「', 2) + out.deleted_lobe_name + t('」及所属 ', 3) + out.deleted_memories_count + t(' 条记忆 (释放 ', 3) + out.freed_disk_mb + ' MB)');
     await refreshStatus();
   } catch (err) {
-    showToast('删除区块失败: ' + err.message, true);
+    showToast(t('删除区块失败: ', 2) + err.message, true);
   }
 }
 
 async function deleteSynapse(lobeId, id) {
-  showToast('正在从区块物理切除记忆 #' + id + '…');
+  showToast(t('正在从区块物理切除记忆 #', 2) + id + '…');
   try {
     const res = await fetch('/api/lobes/' + encodeURIComponent(lobeId) + '/synapses/' + id, { method: 'DELETE' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const out = await res.json();
-    showToast('🗑️ 已从【' + out.lobe_name + '】物理切除记忆 #' + id + '（耗时 ' + out.elapsed_ms + ' ms）');
+    showToast(t('🗑️ 已从【', 2) + out.lobe_name + t('】物理切除记忆 #', 3) + id + t('（耗时 ', 3) + out.elapsed_ms + t(' ms）', 1));
     await refreshStatus();
   } catch (err) {
-    showToast('删除失败: ' + err.message, true);
+    showToast(t('删除失败: ', 2) + err.message, true);
   }
 }
 
@@ -4937,39 +5573,39 @@ async function pruneByTime() {
   const hrs = parseFloat((pSel && pSel.value) || '24');
   const lid = getSelectedManageLobeId();
   const lbObj = ((cachedState && cachedState.lobes) || []).find(l => l.lobe_id === lid);
-  const lbLabel = lbObj ? lbObj.name : '当前区块';
-  if (!confirm('确认在「' + lbLabel + '」中物理切除所有早于 ' + hrs + ' 小时的旧记忆吗？')) return;
+  const lbLabel = lbObj ? lbObj.name : t('当前区块');
+  if (!confirm(t('确认在「', 2) + lbLabel + t('」中物理切除所有早于 ', 3) + hrs + t(' 小时的旧记忆吗？', 1))) return;
   try {
     const res = await fetch('/api/prune', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ older_than_hours: hrs, lobe_id: lid }),
     });
     const out = await res.json();
-    showToast('⏳ 已从「' + lbLabel + '」清理 ' + out.deleted_ids.length + ' 块旧记忆 (' + out.elapsed_ms + ' ms)');
+    showToast(t('⏳ 已从「', 2) + lbLabel + t('」清理 ', 3) + out.deleted_ids.length + t(' 块旧记忆 (', 3) + out.elapsed_ms + ' ms)');
     await refreshStatus();
   } catch (err) {
-    showToast('时间清理失败: ' + err.message, true);
+    showToast(t('时间清理失败: ', 2) + err.message, true);
   }
 }
 
 async function clearCurrentLobeSynapses() {
   const lid = getSelectedManageLobeId();
   const lbObj = ((cachedState && cachedState.lobes) || []).find(l => l.lobe_id === lid);
-  const lbLabel = lbObj ? lbObj.name : '当前区块';
-  if (!confirm('确认清空区块「' + lbLabel + '」内的全部记忆（保留区块本身）吗？')) return;
+  const lbLabel = lbObj ? lbObj.name : t('当前区块');
+  if (!confirm(t('确认清空区块「', 2) + lbLabel + t('」内的全部记忆（保留区块本身）吗？', 1))) return;
   try {
     const res = await fetch('/api/synapses?lobe_id=' + encodeURIComponent(lid), { method: 'DELETE' });
     const out = await res.json();
-    showToast('已清空「' + lbLabel + '」内全部 ' + out.cleared_memories + ' 条记忆 (' + out.elapsed_ms + ' ms)');
+    showToast(t('已清空「', 2) + lbLabel + t('」内全部 ', 3) + out.cleared_memories + t(' 条记忆 (', 3) + out.elapsed_ms + ' ms)');
     await refreshStatus();
   } catch (err) {
-    showToast('清空失败: ' + err.message, true);
+    showToast(t('清空失败: ', 2) + err.message, true);
   }
 }
 
 function clearContext() {
   const s = activeSession();
-  if (s.messages.length && !confirm('清空当前会话「' + (s.title || DEFAULT_SESSION_TITLE) + '」的全部对话历史？\n\n已刻入记忆区块的突触不受影响。')) return;
+  if (s.messages.length && !confirm(t('清空当前会话「', 2) + (s.title || DEFAULT_SESSION_TITLE) + t('」的全部对话历史？\n\n已刻入记忆区块的突触不受影响。', 1))) return;
   s.messages = [];
   chatHistory = s.messages;
   s.titled_at = 0;
@@ -4979,7 +5615,7 @@ function clearContext() {
   if (box) {
     const note = document.createElement('div');
     note.className = 'msg system-note';
-    note.textContent = '✨ 已清空本会话的上下文历史（0 历史 Token）。现在提问将 100% 验证所选记忆区块的内部突触直连输出。';
+    note.textContent = t('✨ 已清空本会话的上下文历史（0 历史 Token）。现在提问将 100% 验证所选记忆区块的内部突触直连输出。');
     box.appendChild(note);
     stickToBottom = true;
     setMessagesScrollTop(box.scrollHeight || 0);
@@ -4995,15 +5631,15 @@ async function changeThinkingLevel(level) {
     if (!res.ok) throw new Error(await res.text());
     const out = await res.json();
     const labelMap = {
-      off: '⚡ 已关闭模型思考（极速直答）',
-      low: '🌱 已切换为【轻量思考 Low】（思考中动态意识捕捉已开启）',
-      medium: '🧠 已切换为【标准思考 Medium】（思考中动态记忆意识捕捉与突触注入已开启）',
-      high: '🔥 已切换为【深度思考 High】（多跳深层意识捕捉与突触注入已开启）',
+      off: t('⚡ 已关闭模型思考（极速直答）'),
+      low: t('🌱 已切换为【轻量思考 Low】（思考中动态意识捕捉已开启）'),
+      medium: t('🧠 已切换为【标准思考 Medium】（思考中动态记忆意识捕捉与突触注入已开启）'),
+      high: t('🔥 已切换为【深度思考 High】（多跳深层意识捕捉与突触注入已开启）'),
     };
     renderTopGenSettingsBadge();
-    showToast(labelMap[out.thinking_level] || '✓ 思考等级: ' + out.thinking_level);
+    showToast(labelMap[out.thinking_level] || t('✓ 思考等级: ', 2) + out.thinking_level);
   } catch (err) {
-    showToast('切换思考等级失败: ' + err.message, true);
+    showToast(t('切换思考等级失败: ', 2) + err.message, true);
   }
 }
 
@@ -5050,14 +5686,14 @@ async function sendChat() {
   thoughtBox.addEventListener('toggle', () => updateScrollNavBar());
   const thoughtSummary = document.createElement('summary');
   const thinkModeHint = enableLiveListen
-    ? ' · 实时监听隐藏层记忆意识…'
-    : (enableRecallMemory ? ' · recall_memory 主动检索已开启…' : '…');
-  thoughtSummary.textContent = '🌀 正在内部思考 (' + thinkingLevel.toUpperCase() + ')' + thinkModeHint;
+    ? t(' · 实时监听隐藏层记忆意识…')
+    : (enableRecallMemory ? t(' · recall_memory 主动检索已开启…') : '…');
+  thoughtSummary.textContent = t('🌀 正在内部思考 (', 2) + thinkingLevel.toUpperCase() + ')' + thinkModeHint;
   const thoughtInjBox = document.createElement('div');
   thoughtInjBox.className = 'thought-inj-list';
   const thoughtBody = document.createElement('div');
   thoughtBody.className = 'thought-body';
-  thoughtBody.textContent = '正在唤醒外周突触感知场…';
+  thoughtBody.textContent = t('正在唤醒外周突触感知场…');
   thoughtBox.appendChild(thoughtSummary);
   thoughtBox.appendChild(thoughtInjBox);
   thoughtBox.appendChild(thoughtBody);
@@ -5069,7 +5705,7 @@ async function sendChat() {
   liveFlashbackBox.style.display = 'none';
   const contentSpan = document.createElement('div');
   contentSpan.className = 'md-body plain';
-  contentSpan.textContent = thinkingLevel !== 'off' ? '' : '神经元激活流式生成中…';
+  contentSpan.textContent = thinkingLevel !== 'off' ? '' : t('神经元激活流式生成中…');
   const telDiv = document.createElement('div');
   telDiv.className = 'telemetry';
   telDiv.style.display = 'none';
@@ -5151,9 +5787,9 @@ async function sendChat() {
             engraveBanner.style.background = 'var(--amber-soft)';
             engraveBanner.style.borderColor = 'var(--amber-line)';
             engraveBanner.style.color = 'var(--amber)';
-            engraveBanner.textContent = '📌 已永久刻入核心法则【' + enc.lobe_name + '】#' + enc.engram_id + '（常驻激活 · ' + enc.elapsed_ms + 'ms）：' + String(enc.distilled_fact || '').slice(0, 90);
+            engraveBanner.textContent = t('📌 已永久刻入核心法则【', 2) + enc.lobe_name + t('】#', 3) + enc.engram_id + t('（常驻激活 · ', 3) + enc.elapsed_ms + t('ms）：', 3) + String(enc.distilled_fact || '').slice(0, 90);
           } else {
-            engraveBanner.textContent = '✅ 已永久刻入突触【' + enc.lobe_name + '】#' + enc.engram_id + '（已落盘 + 同步 4-bit 突触场 · ' + enc.elapsed_ms + 'ms）：' + String(enc.distilled_fact || '').slice(0, 90);
+            engraveBanner.textContent = t('✅ 已永久刻入突触【', 2) + enc.lobe_name + t('】#', 3) + enc.engram_id + t('（已落盘 + 同步 4-bit 突触场 · ', 3) + enc.elapsed_ms + t('ms）：', 3) + String(enc.distilled_fact || '').slice(0, 90);
           }
           if (thinkingLevel !== 'off') {
             thoughtBox.style.display = 'block';
@@ -5169,9 +5805,9 @@ async function sendChat() {
               pill.style.color = 'var(--green)';
             }
             pill.textContent = isRule
-              ? '📌 意识捕获【核心法则铭刻】→ 已实时刻入【' + enc.lobe_name + '】#' + enc.engram_id + ' (' + enc.elapsed_ms + 'ms)'
-              : '🧬 意识捕获【主动记忆铭刻】→ 已实时刻入【' + enc.lobe_name + '】#' + enc.engram_id + ' (' + enc.elapsed_ms + 'ms)';
-            pill.title = '铭刻内容: ' + (enc.distilled_fact || '');
+              ? t('📌 意识捕获【核心法则铭刻】→ 已实时刻入【', 2) + enc.lobe_name + t('】#', 3) + enc.engram_id + ' (' + enc.elapsed_ms + 'ms)'
+              : t('🧬 意识捕获【主动记忆铭刻】→ 已实时刻入【', 2) + enc.lobe_name + t('】#', 3) + enc.engram_id + ' (' + enc.elapsed_ms + 'ms)';
+            pill.title = t('铭刻内容: ', 2) + (enc.distilled_fact || '');
             thoughtInjBox.appendChild(pill);
           }
         }
@@ -5180,19 +5816,19 @@ async function sendChat() {
           const ids = (fb.new_engram_ids || []).map(id => '#' + id).join(', ');
           const cnt = (fb.new_engram_ids || []).length;
           const phaseMap = {
-            prefill_tap: '首轮顺路闪回',
-            early_rollback_tap: '首段静默闪回',
-            active_focus_gaze: '意识追索主动注入',
-            mid_thought_rebuild: '边思考边注(重建缓存)',
-            mid_thought_hot_attach: '边思考边注(热挂载)',
-            mid_thought_ephemeral_suffix: '边思考边注(热追加后缀)',
-            prefill_tap_ephemeral_suffix: '首轮顺路闪回(热追加后缀)',
-            early_rollback_ephemeral_suffix: '首段闪回(热追加后缀)',
-            mid_answer_ephemeral_suffix: '边答边注(热追加后缀)',
-            mid_answer_rebuild: '边答边注(重建缓存)',
-            mid_answer_hot_attach: '边答边注(热挂载)',
+            prefill_tap: t('首轮顺路闪回'),
+            early_rollback_tap: t('首段静默闪回'),
+            active_focus_gaze: t('意识追索主动注入'),
+            mid_thought_rebuild: t('边思考边注(重建缓存)'),
+            mid_thought_hot_attach: t('边思考边注(热挂载)'),
+            mid_thought_ephemeral_suffix: t('边思考边注(热追加后缀)'),
+            prefill_tap_ephemeral_suffix: t('首轮顺路闪回(热追加后缀)'),
+            early_rollback_ephemeral_suffix: t('首段闪回(热追加后缀)'),
+            mid_answer_ephemeral_suffix: t('边答边注(热追加后缀)'),
+            mid_answer_rebuild: t('边答边注(重建缓存)'),
+            mid_answer_hot_attach: t('边答边注(热挂载)'),
           };
-          const phaseLbl = phaseMap[fb.phase] || fb.phase || '实时闪回';
+          const phaseLbl = phaseMap[fb.phase] || fb.phase || t('实时闪回');
           liveFlashbackBox.style.display = 'flex';
           const pill = document.createElement('span');
           pill.className = 'thought-inj-pill';
@@ -5207,19 +5843,19 @@ async function sendChat() {
           }
           const modeTag = fb.index_mode ? '[' + ((INDEX_MODE_META[fb.index_mode] && INDEX_MODE_META[fb.index_mode].short) || fb.index_mode) + '] ' : '';
           const stageDetail = (fb.stage1_ms || fb.stage2_ms)
-            ? '粗筛' + (fb.stage1_ms || 0) + 'ms' + (fb.stage2_ms ? '+精排' + fb.stage2_ms + 'ms' : '')
-            : '监听' + fb.probe_ms + 'ms';
+            ? t('粗筛', 2) + (fb.stage1_ms || 0) + 'ms' + (fb.stage2_ms ? t('+精排', 2) + fb.stage2_ms + 'ms' : '')
+            : t('监听', 2) + fb.probe_ms + 'ms';
           const wsCnt = fb.window_slices ? Object.keys(fb.window_slices).length : 0;
-          const injTag = fb.cache_hit ? '⚡LRU缓存 ' + fb.inject_ms + 'ms' : (wsCnt ? '窗口注入' : '注入') + fb.inject_ms + 'ms';
-          const focusHint = fb.phase === 'active_focus_gaze' && fb.thought_excerpt ? '「' + fb.thought_excerpt.slice(0, 26) + '」 ' : '';
-          const pillHead = '⚡ ' + modeTag + phaseLbl + ' ' + focusHint + '(+' + cnt + '块: ' + ids + ' · Z=' + fb.peak_z + ' · ' + stageDetail + ' / ';
+          const injTag = fb.cache_hit ? t('⚡LRU缓存 ', 2) + fb.inject_ms + 'ms' : (wsCnt ? t('窗口注入') : t('注入')) + fb.inject_ms + 'ms';
+          const focusHint = fb.phase === 'active_focus_gaze' && fb.thought_excerpt ? t('「', 2) + fb.thought_excerpt.slice(0, 26) + t('」 ', 1) : '';
+          const pillHead = '⚡ ' + modeTag + phaseLbl + ' ' + focusHint + '(+' + cnt + t('块: ', 3) + ids + ' · Z=' + fb.peak_z + ' · ' + stageDetail + ' / ';
           pill.textContent = pillHead + injTag + ')';
           fbPills.set(fb.phase + '|' + ids, { pill, pillHead, injTag });
-          if (fb.thought_excerpt) pill.title = '意识追索焦点: ' + fb.thought_excerpt;
+          if (fb.thought_excerpt) pill.title = t('意识追索焦点: ', 2) + fb.thought_excerpt;
           liveFlashbackBox.appendChild(pill);
           if (thinkingLevel !== 'off') {
             dynInjTotal += cnt;
-            thoughtSummary.textContent = '🌀 内部思考中 (' + thinkingLevel.toUpperCase() + ') · ⚡ 实时旁路闪回注入 +' + dynInjTotal + ' 块记忆…';
+            thoughtSummary.textContent = t('🌀 内部思考中 (', 2) + thinkingLevel.toUpperCase() + t(') · ⚡ 实时旁路闪回注入 +', 3) + dynInjTotal + t(' 块记忆…', 1);
           }
         }
         if (evt.live_flashback_timing) {
@@ -5228,8 +5864,8 @@ async function sendChat() {
           const key = tm.phase + '|' + (tm.new_engram_ids || []).map(id => '#' + id).join(', ');
           const ent = fbPills.get(key);
           if (ent) {
-            const sfxToks = tm.live_suffix_tokens ? ' · 追加' + tm.live_suffix_tokens + 'tok' : '';
-            ent.pill.textContent = ent.pillHead + ent.injTag + ' + 预填' + tm.rebuild_prefill_ms + 'ms = 总停顿' + tm.total_pause_ms + 'ms' + sfxToks + ')';
+            const sfxToks = tm.live_suffix_tokens ? t(' · 追加', 2) + tm.live_suffix_tokens + 'tok' : '';
+            ent.pill.textContent = ent.pillHead + ent.injTag + t(' + 预填', 3) + tm.rebuild_prefill_ms + t('ms = 总停顿', 3) + tm.total_pause_ms + 'ms' + sfxToks + ')';
           }
         }
         if (evt.thought_injection && !evt.thought_injection.phase) {
@@ -5238,23 +5874,23 @@ async function sendChat() {
           dynInjTotal += (inj.new_engram_ids || []).length;
           const pill = document.createElement('span');
           pill.className = 'thought-inj-pill';
-          pill.textContent = '⚡ 思考意识闪回注入 (+' + (inj.new_engram_ids || []).length + '块: ' + ids + ' · ΔAttn=' + inj.peak_attn + ')';
-          pill.title = '触发思考片段: ' + (inj.thought_excerpt || '');
+          pill.textContent = t('⚡ 思考意识闪回注入 (+', 2) + (inj.new_engram_ids || []).length + t('块: ', 3) + ids + ' · ΔAttn=' + inj.peak_attn + ')';
+          pill.title = t('触发思考片段: ', 2) + (inj.thought_excerpt || '');
           thoughtInjBox.appendChild(pill);
-          thoughtSummary.textContent = '🌀 内部思考中 (' + thinkingLevel.toUpperCase() + ') · ⚡ 已动态捕捉注入 +' + dynInjTotal + ' 块关联记忆…';
+          thoughtSummary.textContent = t('🌀 内部思考中 (', 2) + thinkingLevel.toUpperCase() + t(') · ⚡ 已动态捕捉注入 +', 3) + dynInjTotal + t(' 块关联记忆…', 1);
         }
         if (evt.thought_done) {
           const td = evt.thought_done;
           const sec = ((td.thinking_ms || 0) / 1000).toFixed(1);
-          const injTxt = dynInjTotal > 0 ? ' · ⚡ 动态注入 +' + dynInjTotal + ' 块记忆' : '';
-          const loopTxt = td.loop_guard ? ' · ⛔ 已熔断列表循环' : '';
+          const injTxt = dynInjTotal > 0 ? t(' · ⚡ 动态注入 +', 2) + dynInjTotal + t(' 块记忆', 1) : '';
+          const loopTxt = td.loop_guard ? t(' · ⛔ 已熔断列表循环') : '';
           if (typeof td.thought_text === 'string') {
             finalThought = td.thought_text;
             if (td.loop_guard) thoughtBody.textContent = finalThought;
           }
           const tbStr = td.thinking_budget ? '/' + td.thinking_budget : '';
-          thoughtSummary.textContent = '💭 内部思考过程 (' + (td.thinking_level || thinkingLevel).toUpperCase() + ' · ' + (td.thinking_tokens || 0) + tbStr + ' Tokens · ' + sec + 's' + injTxt + loopTxt + ') [点击展开/收起]';
-          if (!accText) contentSpan.textContent = '思考收束，正在输出回答…';
+          thoughtSummary.textContent = t('💭 内部思考过程 (', 2) + (td.thinking_level || thinkingLevel).toUpperCase() + ' · ' + (td.thinking_tokens || 0) + tbStr + ' Tokens · ' + sec + 's' + injTxt + loopTxt + t(') [点击展开/收起]', 1);
+          if (!accText) contentSpan.textContent = t('思考收束，正在输出回答…');
         }
         if (evt.delta) {
           if (accThought && thoughtBox.open && accText.length === 0) thoughtBox.open = false;
@@ -5275,36 +5911,36 @@ async function sendChat() {
           let surgHtml = '';
           if (neuro.auto_surgery) {
             const s = neuro.auto_surgery;
-            const rep = (s.superseded_engram_ids && s.superseded_engram_ids.length) ? ' · 自动替换旧块:' + s.superseded_engram_ids.join(',') : '';
+            const rep = (s.superseded_engram_ids && s.superseded_engram_ids.length) ? t(' · 自动替换旧块:', 2) + s.superseded_engram_ids.join(',') : '';
             const tsInfo = s.created_time_str ? ' · 🕒 ' + s.created_time_str : '';
-            const ruleTag = s.is_core_rule ? '📌[核心人设法则常驻] ' : '🧬[意识主动铭刻] ';
-            surgHtml = '<div class="surg-tag" style="color:var(--green);">' + ruleTag + '已实时刻入突触场【' + escHtml(s.lobe_name || '') + '】→ 记忆 #' + s.engram_id + ' (' + s.neuron_count + ' 槽位' + tsInfo + ', ' + s.elapsed_ms + ' ms' + rep + ')</div>';
+            const ruleTag = s.is_core_rule ? t('📌[核心人设法则常驻] ') : t('🧬[意识主动铭刻] ');
+            surgHtml = '<div class="surg-tag" style="color:var(--green);">' + ruleTag + t('已实时刻入突触场【', 3) + escHtml(s.lobe_name || '') + t('】→ 记忆 #', 3) + s.engram_id + ' (' + s.neuron_count + t(' 槽位', 3) + tsInfo + ', ' + s.elapsed_ms + ' ms' + rep + ')</div>';
           }
           if (neuro.auto_forget && neuro.auto_forget.deleted_ids && neuro.auto_forget.deleted_ids.length) {
             const f = neuro.auto_forget;
-            const fromLb = (f.deleted_from_lobes && f.deleted_from_lobes.length) ? '【' + f.deleted_from_lobes.map(escHtml).join('、') + '】' : '';
-            surgHtml += '<div class="surg-tag" style="color:var(--red);">🗑️ 对话触发物理切除 → 已从' + fromLb + '移除记忆 #' + f.deleted_ids.join(', #') + ' (' + f.elapsed_ms + ' ms)</div>';
+            const fromLb = (f.deleted_from_lobes && f.deleted_from_lobes.length) ? t('【', 2) + f.deleted_from_lobes.map(escHtml).join(t('、')) + t('】', 1) : '';
+            surgHtml += t('<div class="surg-tag" style="color:var(--red);">🗑️ 对话触发物理切除 → 已从', 2) + fromLb + t('移除记忆 #', 3) + f.deleted_ids.join(', #') + ' (' + f.elapsed_ms + ' ms)</div>';
           }
-          const qUsed = (tel.query_lobe_names && tel.query_lobe_names.length) ? tel.query_lobe_names.join('+') : '无区块';
+          const qUsed = (tel.query_lobe_names && tel.query_lobe_names.length) ? tel.query_lobe_names.join('+') : t('无区块');
           if (neuro.v9_intercept) {
             const ic = neuro.v9_intercept;
             const mt = neuro.v9_materialize || {};
             const gi = neuro.v9_global_intuition || {};
             const tc = neuro.v9_thought_consciousness || {};
-            const giKb = (gi.kv_bits || 4) + '-bit场 ';
+            const giKb = (gi.kv_bits || 4) + t('-bit场 ', 1);
             if (gi.mode === '48mb_only') {
-              surgHtml += '<div class="surg-tag" style="color:var(--green);">🟢 纯快权重直出 (GDN ' + (gi.gdn_state_mb || 0) + 'M + ' + giKb + (gi.fa_field_mb || 0) + 'M · 0 局部放大镜槽位 · 0ms 检索重演)</div>';
+              surgHtml += t('<div class="surg-tag" style="color:var(--green);">🟢 纯快权重直出 (GDN ', 2) + (gi.gdn_state_mb || 0) + 'M + ' + giKb + (gi.fa_field_mb || 0) + t('M · 0 局部放大镜槽位 · 0ms 检索重演)</div>', 1);
             } else {
               const gTag = (gi.mode === 'hybrid' && gi.active)
                 ? (gi.has_gdn_layers !== false
                   ? '[GDN ' + (gi.gdn_state_mb || 0) + 'M+' + giKb + (gi.fa_field_mb || 0) + 'M] '
-                  : '[Gemma4 Layer-5场 ' + (gi.fa_field_mb || 0) + 'M] ')
+                  : t('[Gemma4 Layer-5场 ', 2) + (gi.fa_field_mb || 0) + 'M] ')
                 : '';
               const hitStr = (ic.scores && ic.scores.length)
                 ? ic.scores.map(x => '#' + x.engram_id + '(ΔAttn=' + (x.attn_gain === undefined ? x.sim : x.attn_gain) + ',Z=' + x.z_score + ')').join(', ')
-                : '静息态平衡(未唤醒局部块)';
+                : t('静息态平衡(未唤醒局部块)');
               const pinRules = (mt.pinned_core_rules && mt.pinned_core_rules.length)
-                ? ' · 📌常驻法则:[' + mt.pinned_core_rules.map(x => '#' + x.split(':#')[1]).join(',') + ']'
+                ? t(' · 📌常驻法则:[', 2) + mt.pinned_core_rules.map(x => '#' + x.split(':#')[1]).join(',') + ']'
                 : '';
               const lf = neuro.v9_live_flashback || null;
               const ff = neuro.v9_feature_flags || {
@@ -5312,29 +5948,29 @@ async function sendChat() {
                 prompt_injection: enablePromptInjection,
                 live_listen: enableLiveListen,
               };
-              const flagSummary = 'recall_memory:' + (ff.recall_memory ? '开' : '关') + ' · 提示注入:' + (ff.prompt_injection ? '开' : '关') + ' · 边答边注监听:' + (ff.live_listen ? '开' : '关');
+              const flagSummary = 'recall_memory:' + (ff.recall_memory ? t('开') : t('关')) + t(' · 提示注入:', 3) + (ff.prompt_injection ? t('开') : t('关')) + t(' · 边答边注监听:', 3) + (ff.live_listen ? t('开') : t('关'));
               if (lf) {
                 if (lf.enabled) {
-                  surgHtml += '<div class="surg-tag" style="color:var(--amber);">⚡ ' + gTag + '边答边注实时监听 (0 前置查库 · 监听 ' + (lf.total_taps || 0) + ' 次 / 共 ' + (lf.total_tap_ms || 0) + 'ms · 注入停顿 ' + (lf.total_inject_pause_ms || 0) + 'ms · 模式:' + escHtml(lf.mid_stream_mode || 'rebuild') + '): [' + escHtml(hitStr) + ']' + escHtml(pinRules) + ' · 中央凹工作池 ' + (mt.working_slots || 0) + ' 槽位 (' + (mt.working_mb || 0) + 'MB) · 开关[' + escHtml(flagSummary) + ']</div>';
+                  surgHtml += '<div class="surg-tag" style="color:var(--amber);">⚡ ' + gTag + t('边答边注实时监听 (0 前置查库 · 监听 ', 3) + (lf.total_taps || 0) + t(' 次 / 共 ', 3) + (lf.total_tap_ms || 0) + t('ms · 注入停顿 ', 3) + (lf.total_inject_pause_ms || 0) + t('ms · 模式:', 3) + escHtml(lf.mid_stream_mode || 'rebuild') + '): [' + escHtml(hitStr) + ']' + escHtml(pinRules) + t(' · 中央凹工作池 ', 3) + (mt.working_slots || 0) + t(' 槽位 (', 3) + (mt.working_mb || 0) + t('MB) · 开关[', 3) + escHtml(flagSummary) + ']</div>';
                 } else {
-                  surgHtml += '<div class="surg-tag" style="color:var(--ink-3);">⚪ ' + gTag + '边答边注实时监听已关闭 (' + (lf.total_taps ? '主动追索 ' + lf.total_taps + ' 次 / ' + (lf.total_tap_ms || 0) + 'ms' : '未触发监听') + '): [' + escHtml(hitStr) + ']' + escHtml(pinRules) + ' · 中央凹工作池 ' + (mt.working_slots || 0) + ' 槽位 (' + (mt.working_mb || 0) + 'MB) · 开关[' + escHtml(flagSummary) + ']</div>';
+                  surgHtml += '<div class="surg-tag" style="color:var(--ink-3);">⚪ ' + gTag + t('边答边注实时监听已关闭 (', 3) + (lf.total_taps ? t('主动追索 ', 2) + lf.total_taps + t(' 次 / ', 3) + (lf.total_tap_ms || 0) + 'ms' : t('未触发监听')) + '): [' + escHtml(hitStr) + ']' + escHtml(pinRules) + t(' · 中央凹工作池 ', 3) + (mt.working_slots || 0) + t(' 槽位 (', 3) + (mt.working_mb || 0) + t('MB) · 开关[', 3) + escHtml(flagSummary) + ']</div>';
                 }
               } else {
-                surgHtml += '<div class="surg-tag" style="color:var(--amber);">🧠 ' + gTag + '提问初始注意力注视 (' + ic.intercept_ms + 'ms · 0向量/0词表): [' + escHtml(hitStr) + ']' + escHtml(pinRules) + ' · 中央凹全精度工作池 ' + (mt.working_slots || 0) + ' 槽位 (' + (mt.working_mb || 0) + 'MB) · 开关[' + escHtml(flagSummary) + ']</div>';
+                surgHtml += '<div class="surg-tag" style="color:var(--amber);">🧠 ' + gTag + t('提问初始注意力注视 (', 3) + ic.intercept_ms + t('ms · 0向量/0词表): [', 3) + escHtml(hitStr) + ']' + escHtml(pinRules) + t(' · 中央凹全精度工作池 ', 3) + (mt.working_slots || 0) + t(' 槽位 (', 3) + (mt.working_mb || 0) + t('MB) · 开关[', 3) + escHtml(flagSummary) + ']</div>';
               }
               if (tc.enabled) {
-                const intentMap = { query: '查询检索', record: '🧬主动记忆铭刻', core_rule: '📌核心法则铭刻', forget: '🗑️记忆抹除' };
-                const intentStr = intentMap[tc.detected_intent || 'query'] || '查询检索';
+                const intentMap = { query: t('查询检索'), record: t('🧬主动记忆铭刻'), core_rule: t('📌核心法则铭刻'), forget: t('🗑️记忆抹除') };
+                const intentStr = intentMap[tc.detected_intent || 'query'] || t('查询检索');
                 const injArr = (tc.injections || []).flatMap(x => (x.new_engram_ids || []).map(id => '#' + id));
                 const injDesc = injArr.length
-                  ? '⚡ 动态唤醒并重注入 +' + injArr.length + ' 块 [' + injArr.join(', ') + ']'
-                  : '初始/常驻工作池已覆盖思考线索(0 额外重注入)';
-                surgHtml += '<div class="surg-tag" style="color:var(--cyan);">💭 思考期双向意识 (' + String(tc.thinking_level || '').toUpperCase() + ' · 元意图:[' + intentStr + '] · 思考 ' + (tc.thinking_tokens || 0) + ' tok/' + (tc.thinking_ms || 0) + 'ms · 扫描 ' + (tc.sweeps_run || 0) + ' 次): ' + escHtml(injDesc) + '</div>';
+                  ? t('⚡ 动态唤醒并重注入 +', 2) + injArr.length + t(' 块 [', 3) + injArr.join(', ') + ']'
+                  : t('初始/常驻工作池已覆盖思考线索(0 额外重注入)');
+                surgHtml += t('<div class="surg-tag" style="color:var(--cyan);">💭 思考期双向意识 (', 2) + String(tc.thinking_level || '').toUpperCase() + t(' · 元意图:[', 3) + intentStr + t('] · 思考 ', 3) + (tc.thinking_tokens || 0) + ' tok/' + (tc.thinking_ms || 0) + t('ms · 扫描 ', 3) + (tc.sweeps_run || 0) + t(' 次): ', 3) + escHtml(injDesc) + '</div>';
               }
             }
           }
           telDiv.style.display = 'block';
-          telDiv.innerHTML = '⚡ 查询区块: [' + escHtml(qUsed) + '] (活跃槽位 ' + (tel.total_synaptic_neurons || 0) + ') · Token ' + (evt.completion_tokens === undefined ? '-' : evt.completion_tokens) + ' · ' + neuro.generation_ms + 'ms' + surgHtml;
+          telDiv.innerHTML = t('⚡ 查询区块: [', 2) + escHtml(qUsed) + t('] (活跃槽位 ', 3) + (tel.total_synaptic_neurons || 0) + ') · Token ' + (evt.completion_tokens === undefined ? '-' : evt.completion_tokens) + ' · ' + neuro.generation_ms + 'ms' + surgHtml;
           if (neuro.auto_surgery || neuro.auto_forget) refreshStatus();
         }
       }
@@ -5343,13 +5979,13 @@ async function sendChat() {
   } catch (err) {
     if (err.name === 'AbortError') {
       telDiv.style.display = 'block';
-      telDiv.textContent = '⏹ 已手动停止生成';
+      telDiv.textContent = t('⏹ 已手动停止生成');
       streamPainter.final(accText);
       saveTurn();
     } else {
       aDiv.style.borderColor = 'var(--red)';
       contentSpan.className = 'md-body plain';
-      contentSpan.textContent = '请求异常: ' + err.message;
+      contentSpan.textContent = t('请求异常: ', 2) + err.message;
     }
   } finally {
     activeAbort = null;
@@ -5372,7 +6008,7 @@ async function cancelIngest() {
   const cBtn = byId('cancelIngestBtn');
   if (cBtn) {
     cBtn.disabled = true;
-    cBtn.textContent = '⏳ 正在安全落盘停止…';
+    cBtn.textContent = t('⏳ 正在安全落盘停止…');
   }
   try {
     await fetch('/api/ingest/cancel', { method: 'POST' });
@@ -5385,12 +6021,12 @@ async function onPickIngestFile(inp) {
   const f = inp.files && inp.files[0];
   if (!f) return;
   inp.value = '';
-  showToast('正在读取本地文件「' + f.name + '」(' + (f.size / (1024 * 1024)).toFixed(2) + ' MB)…');
+  showToast(t('正在读取本地文件「', 2) + f.name + t('」(', 3) + (f.size / (1024 * 1024)).toFixed(2) + ' MB)…');
   try {
     const txt = await f.text();
     await runStreamingIngest(txt, f.name);
   } catch (err) {
-    showToast('读取文件失败: ' + err.message, true);
+    showToast(t('读取文件失败: ', 2) + err.message, true);
   }
 }
 
@@ -5408,7 +6044,7 @@ async function implantData() {
       await startDistill48MB(lb.lobe_id);
       return;
     }
-    showToast('⚠️ 请先粘贴要导入的新文本，或点击右上【📂 选本地文件】！', true);
+    showToast(t('⚠️ 请先粘贴要导入的新文本，或点击右上【📂 选本地文件】！'), true);
     if (el.focus) el.focus();
     return;
   }
@@ -5435,12 +6071,12 @@ async function runStreamingIngest(sourceVal, fileLabel) {
   if (pickProjBtn0) pickProjBtn0.disabled = true;
   if (cancelBtn) {
     cancelBtn.disabled = false;
-    cancelBtn.textContent = '⏹ 安全停止(保留已入库)';
+    cancelBtn.textContent = t('⏹ 安全停止(保留已入库)');
     cancelBtn.style.display = 'inline-block';
   }
   if (progWrap) progWrap.style.display = 'block';
   if (progBar) progBar.style.width = '2%';
-  if (progTxt) progTxt.textContent = fileLabel ? '正在高速切分「' + fileLabel + '」…' : '正在高速切分数据…';
+  if (progTxt) progTxt.textContent = fileLabel ? t('正在高速切分「', 2) + fileLabel + t('」…', 1) : t('正在高速切分数据…');
 
   let finishedOk = false;
   try {
@@ -5467,55 +6103,55 @@ async function runStreamingIngest(sourceVal, fileLabel) {
         const evt = JSON.parse(blk.slice(6));
         if (evt.stage === 'start') {
           if (progBar) progBar.style.width = '3%';
-          if (progTxt) progTxt.textContent = '【' + evt.lobe_name + '】共 ' + evt.total_chunks + ' 块 · ' + (evt.condense_label || '') + ' · 皮层神经漏斗编译中…';
+          if (progTxt) progTxt.textContent = t('【', 2) + evt.lobe_name + t('】共 ', 3) + evt.total_chunks + t(' 块 · ', 3) + (evt.condense_label || '') + t(' · 皮层神经漏斗编译中…', 1);
         } else if (evt.stage === 'progress') {
           if (progBar) progBar.style.width = evt.pct + '%';
           const spd = evt.tokens_per_sec ? ' · ⚡ ' + evt.tokens_per_sec + ' tok/s' : '';
-          const eta = (evt.eta_s !== undefined) ? ' · 剩余~' + evt.eta_s + 's' : '';
-          if (progTxt) progTxt.textContent = '【' + evt.lobe_name + '】' + evt.done_chunks + '/' + evt.total_chunks + ' 块 (' + evt.pct + '%)' + spd + eta + ' · 显存 ' + evt.active_metal_gb + 'G';
+          const eta = (evt.eta_s !== undefined) ? t(' · 剩余~', 2) + evt.eta_s + 's' : '';
+          if (progTxt) progTxt.textContent = t('【', 2) + evt.lobe_name + t('】', 3) + evt.done_chunks + '/' + evt.total_chunks + t(' 块 (', 3) + evt.pct + '%)' + spd + eta + t(' · 显存 ', 3) + evt.active_metal_gb + 'G';
           const vr = byId('stVram');
           if (vr) vr.textContent = evt.active_metal_gb + 'G';
         } else if (evt.stage === 'pruning') {
-          if (progTxt) progTxt.textContent = '✂️【' + evt.lobe_name + '】槽位 ' + evt.slots_before + ' 超出预算 ' + evt.budget + '，正在自动裁剪…';
+          if (progTxt) progTxt.textContent = t('✂️【', 2) + evt.lobe_name + t('】槽位 ', 3) + evt.slots_before + t(' 超出预算 ', 3) + evt.budget + t('，正在自动裁剪…', 1);
         } else if (evt.stage === 'saving') {
           if (progBar) progBar.style.width = '99%';
-          if (progTxt) progTxt.textContent = '💾 GPU 编译完成 (⚡ ' + (evt.tokens_per_sec || '-') + ' tok/s · 突触 ' + evt.synaptic_lobe_mb + 'MB)，正在一次性原子写入硬盘…';
+          if (progTxt) progTxt.textContent = t('💾 GPU 编译完成 (⚡ ', 2) + (evt.tokens_per_sec || '-') + t(' tok/s · 突触 ', 3) + evt.synaptic_lobe_mb + t('MB)，正在一次性原子写入硬盘…', 1);
         } else if (evt.stage === 'done') {
           if (progBar) progBar.style.width = '100%';
-          const spd = evt.tokens_per_sec ? ' · 平均 ⚡ ' + evt.tokens_per_sec + ' tok/s' : '';
+          const spd = evt.tokens_per_sec ? t(' · 平均 ⚡ ', 2) + evt.tokens_per_sec + ' tok/s' : '';
           const hashBits = [];
-          if (evt.skipped_unchanged_files) hashBits.push('跳过未变更 ' + evt.skipped_unchanged_files + ' 文件');
-          if (evt.updated_files) hashBits.push('覆盖更新 ' + evt.updated_files + ' 文件');
-          if (evt.added_files) hashBits.push('新增 ' + evt.added_files + ' 文件');
-          if (evt.deleted_old_chunks) hashBits.push('先删旧块 ' + evt.deleted_old_chunks);
+          if (evt.skipped_unchanged_files) hashBits.push(t('跳过未变更 ', 2) + evt.skipped_unchanged_files + t(' 文件', 1));
+          if (evt.updated_files) hashBits.push(t('覆盖更新 ', 2) + evt.updated_files + t(' 文件', 1));
+          if (evt.added_files) hashBits.push(t('新增 ', 2) + evt.added_files + t(' 文件', 1));
+          if (evt.deleted_old_chunks) hashBits.push(t('先删旧块 ', 2) + evt.deleted_old_chunks);
           const hashNote = hashBits.length ? ' · ' + hashBits.join(' / ') : '';
           if (progTxt) {
             if (evt.chunks_implanted === 0 && evt.skipped_unchanged_files > 0) {
-              progTxt.textContent = '✓ 哈希过检完成：全部 ' + evt.skipped_unchanged_files + ' 个文件均未变更，无需二次处理';
+              progTxt.textContent = t('✓ 哈希过检完成：全部 ', 2) + evt.skipped_unchanged_files + t(' 个文件均未变更，无需二次处理', 1);
             } else {
               const capNote = evt.compile_policy === 'uncapped'
-                ? '（不设上限 · 全量保留）'
-                : ' / 预算 ' + (evt.slot_budget === undefined ? '-' : evt.slot_budget);
-              progTxt.textContent = '✓ 完成：共写入 ' + evt.chunks_implanted + ' 块 (' + (evt.total_ms / 1000).toFixed(1) + 's' + spd + hashNote + ') · 当前 ' + (evt.total_slots || 0) + ' 槽' + capNote + pruneSummary(evt.auto_prune);
+                ? t('（不设上限 · 全量保留）')
+                : t(' / 预算 ', 2) + (evt.slot_budget === undefined ? '-' : evt.slot_budget);
+              progTxt.textContent = t('✓ 完成：共写入 ', 2) + evt.chunks_implanted + t(' 块 (', 3) + (evt.total_ms / 1000).toFixed(1) + 's' + spd + hashNote + t(') · 当前 ', 3) + (evt.total_slots || 0) + t(' 槽', 3) + capNote + pruneSummary(evt.auto_prune);
             }
           }
           const disk = (evt.index_mb !== null && evt.index_mb !== undefined)
-            ? '索引 ' + evt.index_mb + ' MiB · 区块共 ' + evt.synaptic_lobe_mb + ' MiB'
-            : '区块 ' + evt.synaptic_lobe_mb + ' MiB';
+            ? t('索引 ', 2) + evt.index_mb + t(' MiB · 区块共 ', 3) + evt.synaptic_lobe_mb + ' MiB'
+            : t('区块 ', 2) + evt.synaptic_lobe_mb + ' MiB';
           if (evt.chunks_implanted === 0 && evt.skipped_unchanged_files > 0) {
-            showToast('✓ 【' + evt.lobe_name + '】粘贴的 ' + evt.skipped_unchanged_files + ' 个文件哈希均未变更，已跳过二次处理');
+            showToast('✓ 【' + evt.lobe_name + t('】粘贴的 ', 3) + evt.skipped_unchanged_files + t(' 个文件哈希均未变更，已跳过二次处理', 1));
           } else {
-            showToast('✓ 已向【' + evt.lobe_name + '】导入 ' + evt.chunks_implanted + ' 块记忆 (' + (evt.total_ms / 1000).toFixed(1) + 's' + spd + hashNote + ' · ' + disk + ')');
+            showToast(t('✓ 已向【', 2) + evt.lobe_name + t('】导入 ', 3) + evt.chunks_implanted + t(' 块记忆 (', 3) + (evt.total_ms / 1000).toFixed(1) + 's' + spd + hashNote + ' · ' + disk + ')');
           }
           finishedOk = true;
         } else if (evt.stage === 'cancelled') {
-          showToast('⏹ 已安全停止！已完成的前 ' + evt.chunks_implanted + '/' + evt.total_chunks + ' 块记忆已原子落盘保存至【' + evt.lobe_name + '】，零数据损坏。');
-          if (progTxt) progTxt.textContent = '⏹ 已安全中止：已保留 ' + evt.chunks_implanted + ' 块';
+          showToast(t('⏹ 已安全停止！已完成的前 ', 2) + evt.chunks_implanted + '/' + evt.total_chunks + t(' 块记忆已原子落盘保存至【', 3) + evt.lobe_name + t('】，零数据损坏。', 1));
+          if (progTxt) progTxt.textContent = t('⏹ 已安全中止：已保留 ', 2) + evt.chunks_implanted + t(' 块', 1);
         }
       }
     }
   } catch (err) {
-    showToast('导入异常: ' + err.message, true);
+    showToast(t('导入异常: ', 2) + err.message, true);
   } finally {
     if (cancelBtn) cancelBtn.style.display = 'none';
     btn.disabled = false;
@@ -5586,23 +6222,23 @@ function renderWriteLobeProjectStrip(st) {
       '<div class="proj-folder-info">' +
         '<span>📁</span>' +
         '<span class="proj-folder-path" title="' + escHtml(g.path) + '">' + escHtml(g.path) + '</span>' +
-        '<span class="proj-size-pill">' + g.file_count + ' 文件 · ' + formatBytes(g.total_bytes) + '</span>' +
+        '<span class="proj-size-pill">' + g.file_count + t(' 文件 · ', 3) + formatBytes(g.total_bytes) + '</span>' +
       '</div>' +
       '<div class="row">' +
-        '<button class="secondary xs" type="button" onclick="openLocalProjectModal(\'' + lid + '\', \'' + attrStr(g.path) + '\')">✏️ 编辑选中</button>' +
+        '<button class="secondary xs" type="button" onclick="openLocalProjectModal(\'' + lid + '\', \'' + attrStr(g.path) + t('\')">✏️ 编辑选中</button>', 3) +
       '</div>' +
     '</div>'
   ).join('');
   strip.innerHTML =
     '<div class="proj-linked-head">' +
       '<div class="proj-linked-title">' +
-        '<span>📂 当前区块【' + escHtml(lb.name) + '】已关联本地项目</span>' +
-        '<span class="tag blue">共 ' + lp.selected_file_count + ' 文件 · ' + formatBytes(lp.total_bytes) + '</span>' +
-        '<span class="hint">（上方输入框可随时二次粘贴文本/源码增量导入）</span>' +
+        t('<span>📂 当前区块【', 3) + escHtml(lb.name) + t('】已关联本地项目</span>', 3) +
+        t('<span class="tag blue">共 ', 3) + lp.selected_file_count + t(' 文件 · ', 3) + formatBytes(lp.total_bytes) + '</span>' +
+        t('<span class="hint">（上方输入框可随时二次粘贴文本/源码增量导入）</span>', 3) +
       '</div>' +
       '<div class="row">' +
-        '<button class="secondary xs" type="button" onclick="openLocalProjectModal(\'' + lid + '\')">➕ 添加目录 / 编辑选中</button>' +
-        '<button class="primary sm" type="button" onclick="quickSyncLobeProject(\'' + lid + '\')">🔄 极速过检增量同步</button>' +
+        '<button class="secondary xs" type="button" onclick="openLocalProjectModal(\'' + lid + t('\')">➕ 添加目录 / 编辑选中</button>', 3) +
+        '<button class="primary sm" type="button" onclick="quickSyncLobeProject(\'' + lid + t('\')">🔄 极速过检增量同步</button>', 3) +
       '</div>' +
     '</div>' +
     '<div class="proj-folder-list">' + rowsHtml + '</div>';
@@ -5621,7 +6257,7 @@ function focusPasteForLobe(lobeId) {
     if (el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     el.focus();
   }
-  showToast('📋 已切换至上方粘贴框，可直接二次粘贴文本或 file_path 源码并点击「⚡ 极速固结」增量更新');
+  showToast(t('📋 已切换至上方粘贴框，可直接二次粘贴文本或 file_path 源码并点击「⚡ 极速固结」增量更新'));
 }
 
 function closeProjCtxMenu() {
@@ -5660,7 +6296,7 @@ function resolveTargetLobeForProject(explicitLobeId) {
 async function openLocalProjectModal(explicitLobeId, focusDirPath) {
   const { lid, lb } = resolveTargetLobeForProject(explicitLobeId);
   if (!lid) {
-    showToast('⚠️ 请先创建一个记忆分类区块后再选择本地项目', true);
+    showToast(t('⚠️ 请先创建一个记忆分类区块后再选择本地项目'), true);
     return;
   }
   projState.lobeId = lid;
@@ -5675,9 +6311,9 @@ async function openLocalProjectModal(explicitLobeId, focusDirPath) {
   projState.loadingDirs.clear();
 
   const badge = byId('projModalLobeBadge');
-  if (badge) badge.textContent = '目标区块：' + projState.lobeName;
+  if (badge) badge.textContent = t('目标区块：', 2) + projState.lobeName;
   const treeBox = byId('projTreeContainer');
-  if (treeBox) treeBox.innerHTML = '<div class="empty-note">⏳ 正在加载本地目录树与上次展开路径…</div>';
+  if (treeBox) treeBox.innerHTML = t('<div class="empty-note">⏳ 正在加载本地目录树与上次展开路径…</div>');
   const modal = byId('localProjectModal');
   if (modal) modal.classList.add('open');
 
@@ -5755,7 +6391,7 @@ async function openLocalProjectModal(explicitLobeId, focusDirPath) {
       }
     }
   } catch (err) {
-    if (treeBox) treeBox.innerHTML = '<div class="empty-note" style="color:var(--red);">加载本地目录失败：' + escHtml(err.message) + '</div>';
+    if (treeBox) treeBox.innerHTML = t('<div class="empty-note" style="color:var(--red);">加载本地目录失败：', 2) + escHtml(err.message) + '</div>';
   }
 }
 
@@ -5795,7 +6431,7 @@ function recomputeLoadedDirSizes() {
 function renderProjRootsBar() {
   const bar = byId('projRootsBar');
   if (!bar) return;
-  bar.innerHTML = '<span class="hint" style="font-weight:600;">磁盘 / 根目录：</span>';
+  bar.innerHTML = t('<span class="hint" style="font-weight:600;">磁盘 / 根目录：</span>');
   for (const rt of projState.roots) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -5831,7 +6467,7 @@ async function toggleProjDirExpand(dirPath) {
       recomputeLoadedDirSizes();
     } catch (err) {
       projState.expandedDirs.delete(dirPath);
-      showToast('无法展开目录：' + err.message, true);
+      showToast(t('无法展开目录：', 2) + err.message, true);
     } finally {
       projState.loadingDirs.delete(dirPath);
     }
@@ -5875,10 +6511,10 @@ async function onToggleProjDirCheck(dirPath, checked) {
       }
       projState.selectedDirs.add(dirPath);
       if (data.truncated) {
-        showToast('⚠️ 该目录文件数超过单次上限，已选取前 ' + (data.files || []).length + ' 个文件', true);
+        showToast(t('⚠️ 该目录文件数超过单次上限，已选取前 ', 2) + (data.files || []).length + t(' 个文件', 1), true);
       }
     } catch (err) {
-      showToast('读取目录文件失败：' + err.message, true);
+      showToast(t('读取目录文件失败：', 2) + err.message, true);
     } finally {
       projState.loadingDirs.delete(dirPath);
     }
@@ -5932,7 +6568,7 @@ async function ctxExpandAllSubtree() {
   if (!dirPath) return;
   projState.loadingDirs.add(dirPath);
   renderProjTree();
-  showToast('📂 正在递归展开目录及统计各子目录大小…');
+  showToast(t('📂 正在递归展开目录及统计各子目录大小…'));
   try {
     const res = await fetch('/api/fs/expand_all', {
       method: 'POST',
@@ -5962,12 +6598,12 @@ async function ctxExpandAllSubtree() {
     }
     recomputeLoadedDirSizes();
     showToast(
-      '✓ 已展开 ' + (data.expanded_dirs || []).length + ' 个目录 · 共 ' +
-      (data.total_files || 0) + ' 文件 (' + formatBytes(data.total_bytes || 0) + ')' +
-      (data.truncated ? ' [已达安全展开上限]' : '')
+      t('✓ 已展开 ', 2) + (data.expanded_dirs || []).length + t(' 个目录 · 共 ', 3) +
+      (data.total_files || 0) + t(' 文件 (', 3) + formatBytes(data.total_bytes || 0) + ')' +
+      (data.truncated ? t(' [已达安全展开上限]') : '')
     );
   } catch (err) {
-    showToast('展开目录失败：' + err.message, true);
+    showToast(t('展开目录失败：', 2) + err.message, true);
   } finally {
     projState.loadingDirs.delete(dirPath);
     renderProjTree();
@@ -6022,7 +6658,7 @@ async function jumpToProjPath(explicitPath) {
       targetRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   } catch (err) {
-    showToast('定位目录失败：' + err.message, true);
+    showToast(t('定位目录失败：', 2) + err.message, true);
   }
 }
 
@@ -6105,7 +6741,7 @@ function renderProjTree() {
   const prevScroll = box.scrollTop;
   box.innerHTML = '';
   if (!projState.roots.length) {
-    box.innerHTML = '<div class="empty-note">未发现可访问的本地磁盘目录</div>';
+    box.innerHTML = t('<div class="empty-note">未发现可访问的本地磁盘目录</div>');
     return;
   }
   const frag = document.createDocumentFragment();
@@ -6152,7 +6788,7 @@ function renderProjTree() {
     const nameEl = document.createElement('span');
     nameEl.className = 'pt-name';
     nameEl.textContent = ent.name;
-    nameEl.title = p + (isDir ? '（单击展开 · 右键展开全部子目录与文件）' : '');
+    nameEl.title = p + (isDir ? t('（单击展开 · 右键展开全部子目录与文件）') : '');
     if (isDir) {
       nameEl.onclick = () => toggleProjDirExpand(p);
       row.oncontextmenu = (ev) => openProjCtxMenu(ev, p);
@@ -6167,13 +6803,13 @@ function renderProjTree() {
       if (projState.trackedFiles.has(p)) {
         const tb = document.createElement('span');
         tb.className = 'pt-tracked';
-        tb.textContent = '已入库';
+        tb.textContent = t('已入库');
         badges.appendChild(tb);
       }
       if (ent.is_binary) {
         const bb = document.createElement('span');
         bb.className = 'pt-bin';
-        bb.textContent = '二进制';
+        bb.textContent = t('二进制');
         badges.appendChild(bb);
       }
       const sz = document.createElement('span');
@@ -6184,13 +6820,13 @@ function renderProjTree() {
       if (dirStat.selCount > 0) {
         const sEl = document.createElement('span');
         sEl.className = 'pt-size sel';
-        sEl.textContent = '已选 ' + formatBytes(dirStat.selBytes) + ' · ' + dirStat.selCount + '文件';
+        sEl.textContent = t('已选 ', 2) + formatBytes(dirStat.selBytes) + ' · ' + dirStat.selCount + t('文件', 1);
         badges.appendChild(sEl);
       }
       if (dirStat.totalBytes !== null && (isExp || dirStat.selCount > 0 || !dirStat.partial)) {
         const tEl = document.createElement('span');
         tEl.className = 'pt-size';
-        tEl.textContent = (dirStat.partial ? '已展 ' : '共 ') + formatBytes(dirStat.totalBytes);
+        tEl.textContent = (dirStat.partial ? t('已展 ') : t('共 ')) + formatBytes(dirStat.totalBytes);
         badges.appendChild(tEl);
       }
     }
@@ -6207,7 +6843,7 @@ function renderProjTree() {
         emptyRow.style.paddingLeft = (26 + (depth + 1) * 18) + 'px';
         emptyRow.style.color = 'var(--ink-3)';
         emptyRow.style.fontSize = '11.5px';
-        emptyRow.textContent = '（空目录）';
+        emptyRow.textContent = t('（空目录）');
         frag.appendChild(emptyRow);
       }
     }
@@ -6258,7 +6894,7 @@ function renderProjSelectedBar() {
     return;
   }
   bar.style.display = 'flex';
-  bar.innerHTML = '<span class="hint" style="font-weight:700;">已选目录汇总：</span>';
+  bar.innerHTML = t('<span class="hint" style="font-weight:700;">已选目录汇总：</span>');
   for (const g of groups) {
     const chip = document.createElement('span');
     chip.className = 'proj-sel-chip';
@@ -6266,11 +6902,11 @@ function renderProjSelectedBar() {
     const lbl = document.createElement('span');
     const sep = pathSepOf(g.path);
     const shortName = g.path.split(sep).filter(Boolean).slice(-2).join(sep) || g.path;
-    lbl.textContent = '📁 ' + shortName + ' (' + g.count + '文件 · ' + formatBytes(g.bytes) + ')';
+    lbl.textContent = '📁 ' + shortName + ' (' + g.count + t('文件 · ', 3) + formatBytes(g.bytes) + ')';
     const rm = document.createElement('button');
     rm.type = 'button';
     rm.textContent = '✕';
-    rm.title = '移除此目录下所有已选文件';
+    rm.title = t('移除此目录下所有已选文件');
     rm.onclick = () => onToggleProjDirCheck(g.path, false);
     chip.appendChild(lbl);
     chip.appendChild(rm);
@@ -6287,7 +6923,7 @@ function updateProjTotalSummary() {
     cnt += 1;
     bytes += Number((info && info.size_bytes) || 0);
   }
-  el.textContent = '已选 ' + cnt + ' 个文件 · 总计 ' + formatBytes(bytes);
+  el.textContent = t('已选 ', 2) + cnt + t(' 个文件 · 总计 ', 3) + formatBytes(bytes);
 }
 
 async function confirmLocalProjectSync() {
@@ -6336,7 +6972,7 @@ async function quickSyncLobeProject(lobeId) {
       auto_compile: true,
     });
   } catch (err) {
-    showToast('读取项目配置失败：' + err.message, true);
+    showToast(t('读取项目配置失败：', 2) + err.message, true);
   }
 }
 
@@ -6355,12 +6991,12 @@ async function runLocalProjectSyncStream(lobeId, payload) {
   if (pickProjBtn) pickProjBtn.disabled = true;
   if (cancelBtn) {
     cancelBtn.disabled = false;
-    cancelBtn.textContent = '⏹ 安全停止(保留已入库)';
+    cancelBtn.textContent = t('⏹ 安全停止(保留已入库)');
     cancelBtn.style.display = 'inline-block';
   }
   if (progWrap) progWrap.style.display = 'block';
   if (progBar) progBar.style.width = '4%';
-  if (progTxt) progTxt.textContent = '🔍 正在校验本地项目文件 SHA-256 哈希并执行极速过检…';
+  if (progTxt) progTxt.textContent = t('🔍 正在校验本地项目文件 SHA-256 哈希并执行极速过检…');
 
   let ok = false;
   try {
@@ -6384,51 +7020,51 @@ async function runLocalProjectSyncStream(lobeId, payload) {
         if (!blk.startsWith('data: ')) continue;
         const evt = JSON.parse(blk.slice(6));
         if (evt.stage === 'error') {
-          throw new Error(evt.detail || '同步失败');
+          throw new Error(evt.detail || t('同步失败'));
         } else if (evt.stage === 'scan') {
           if (progBar) progBar.style.width = '6%';
-          if (progTxt) progTxt.textContent = '🔍【' + evt.lobe_name + '】正在扫描 ' + evt.total_selected + ' 个文件的 SHA-256 哈希…';
+          if (progTxt) progTxt.textContent = t('🔍【', 2) + evt.lobe_name + t('】正在扫描 ', 3) + evt.total_selected + t(' 个文件的 SHA-256 哈希…', 1);
         } else if (evt.stage === 'scan_done') {
           if (progBar) progBar.style.width = '14%';
           if (progTxt) {
-            progTxt.textContent = '✓【' + evt.lobe_name + '】哈希过检完成：新增 ' + evt.added_files +
-              ' · 变更 ' + evt.modified_files + ' · 未变更跳过 ' + evt.unchanged_files +
-              ' · 移除 ' + evt.removed_files + '（待入库 ' + evt.total_chunks + ' 块 · 共 ' + formatBytes(evt.total_bytes || 0) + '）';
+            progTxt.textContent = t('✓【', 2) + evt.lobe_name + t('】哈希过检完成：新增 ', 3) + evt.added_files +
+              t(' · 变更 ', 3) + evt.modified_files + t(' · 未变更跳过 ', 3) + evt.unchanged_files +
+              t(' · 移除 ', 3) + evt.removed_files + t('（待入库 ', 3) + evt.total_chunks + t(' 块 · 共 ', 3) + formatBytes(evt.total_bytes || 0) + t('）', 1);
           }
         } else if (evt.stage === 'deleting') {
           if (progBar) progBar.style.width = '18%';
-          if (progTxt) progTxt.textContent = '🗑️【' + evt.lobe_name + '】正在先物理删除变更/移除文件的 ' + evt.deleted_old_chunks + ' 个旧区块…';
+          if (progTxt) progTxt.textContent = t('🗑️【', 2) + evt.lobe_name + t('】正在先物理删除变更/移除文件的 ', 3) + evt.deleted_old_chunks + t(' 个旧区块…', 1);
         } else if (evt.stage === 'progress') {
           if (progBar) progBar.style.width = Math.max(20, evt.pct || 20) + '%';
           const spd = evt.tokens_per_sec ? ' · ⚡ ' + evt.tokens_per_sec + ' tok/s' : '';
-          const eta = (evt.eta_s !== undefined) ? ' · 剩余~' + evt.eta_s + 's' : '';
-          if (progTxt) progTxt.textContent = '【' + evt.lobe_name + '】' + evt.done_chunks + '/' + evt.total_chunks + ' 块 (' + evt.pct + '%)' + spd + eta + ' · 显存 ' + evt.active_metal_gb + 'G';
+          const eta = (evt.eta_s !== undefined) ? t(' · 剩余~', 2) + evt.eta_s + 's' : '';
+          if (progTxt) progTxt.textContent = t('【', 2) + evt.lobe_name + t('】', 3) + evt.done_chunks + '/' + evt.total_chunks + t(' 块 (', 3) + evt.pct + '%)' + spd + eta + t(' · 显存 ', 3) + evt.active_metal_gb + 'G';
           const vr = byId('stVram');
           if (vr) vr.textContent = evt.active_metal_gb + 'G';
         } else if (evt.stage === 'pruning') {
-          if (progTxt) progTxt.textContent = '✂️【' + evt.lobe_name + '】槽位 ' + evt.slots_before + ' 超出预算 ' + evt.budget + '，正在自动裁剪…';
+          if (progTxt) progTxt.textContent = t('✂️【', 2) + evt.lobe_name + t('】槽位 ', 3) + evt.slots_before + t(' 超出预算 ', 3) + evt.budget + t('，正在自动裁剪…', 1);
         } else if (evt.stage === 'saving') {
           if (progBar) progBar.style.width = '99%';
-          if (progTxt) progTxt.textContent = '💾 增量编译完成，正在原子写入索引与项目哈希清单…';
+          if (progTxt) progTxt.textContent = t('💾 增量编译完成，正在原子写入索引与项目哈希清单…');
         } else if (evt.stage === 'done') {
           if (progBar) progBar.style.width = '100%';
-          const summary = '新增 ' + evt.added_files + ' · 更新 ' + evt.modified_files +
-            '（删旧块 ' + (evt.deleted_old_chunks || 0) + '）· 未变更跳过 ' + evt.unchanged_files +
-            (evt.removed_files ? ' · 移除 ' + evt.removed_files : '') +
-            (evt.skipped_files ? ' · 略过二进制/不可读 ' + evt.skipped_files : '');
+          const summary = t('新增 ', 2) + evt.added_files + t(' · 更新 ', 3) + evt.modified_files +
+            t('（删旧块 ', 3) + (evt.deleted_old_chunks || 0) + t('）· 未变更跳过 ', 3) + evt.unchanged_files +
+            (evt.removed_files ? t(' · 移除 ', 2) + evt.removed_files : '') +
+            (evt.skipped_files ? t(' · 略过二进制/不可读 ', 2) + evt.skipped_files : '');
           if (progTxt) {
-            progTxt.textContent = '✓ 增量同步完成【' + evt.lobe_name + '】：' + summary + ' · 写入 ' + evt.chunks_implanted + ' 块 (' + (evt.total_ms / 1000).toFixed(1) + 's)';
+            progTxt.textContent = t('✓ 增量同步完成【', 2) + evt.lobe_name + t('】：', 3) + summary + t(' · 写入 ', 3) + evt.chunks_implanted + t(' 块 (', 3) + (evt.total_ms / 1000).toFixed(1) + 's)';
           }
-          showToast('✓ 【' + evt.lobe_name + '】增量同步完成：' + summary);
+          showToast('✓ 【' + evt.lobe_name + t('】增量同步完成：', 3) + summary);
           ok = true;
         } else if (evt.stage === 'cancelled') {
-          showToast('⏹ 已安全停止同步，已记住当前选中的目录路径与已完成文件。');
-          if (progTxt) progTxt.textContent = '⏹ 已安全中止：已保留 ' + evt.chunks_implanted + ' 块';
+          showToast(t('⏹ 已安全停止同步，已记住当前选中的目录路径与已完成文件。'));
+          if (progTxt) progTxt.textContent = t('⏹ 已安全中止：已保留 ', 2) + evt.chunks_implanted + t(' 块', 1);
         }
       }
     }
   } catch (err) {
-    showToast('项目增量同步异常: ' + err.message, true);
+    showToast(t('项目增量同步异常: ', 2) + err.message, true);
   } finally {
     if (cancelBtn) cancelBtn.style.display = 'none';
     if (btn) btn.disabled = false;
@@ -6447,6 +7083,121 @@ let routerSessions = [];
 let activeRouterSessionId = null;
 let routerAbortCtrl = null;
 let routerBusy = false;
+let routerMode = 'kv';
+let routerScanThinkingLevel = 'off';
+let routerScanBatchSize = 1;
+let lastRouterStatusSnapshot = null;
+
+function getScanThinkingLabel(lvl) {
+  const key = String(lvl || 'off').toLowerCase();
+  if (key === 'low') return t('低思考');
+  if (key === 'medium') return t('中思考');
+  if (key === 'high') return t('高思考');
+  return t('不思考');
+}
+
+function syncRouterModeUI() {
+  const kvBtn = byId('routerModeKvBtn');
+  const scanBtn = byId('routerModeScanBtn');
+  const setBtn = byId('routerScanSettingsBtn');
+  const modeLbl = byId('routerStatusModeLabel');
+  const isScan = routerMode === 'scan';
+  if (kvBtn) kvBtn.classList.toggle('active', !isScan);
+  if (scanBtn) scanBtn.classList.toggle('active', isScan);
+  if (setBtn) {
+    setBtn.style.display = isScan ? 'inline-flex' : 'none';
+    setBtn.textContent = t('⚙️ 循环设置（并发 ', 2) + routerScanBatchSize + ' · ' + getScanThinkingLabel(routerScanThinkingLevel) + t('）', 1);
+  }
+  if (modeLbl) {
+    modeLbl.textContent = isScan ? t('🔄 循环遍历探测路由') : t('🧭 核心路由记忆 (3-bit 全量 KV)');
+  }
+  renderRouterStatusSummary(lastRouterStatusSnapshot);
+}
+
+function renderRouterStatusSummary(st) {
+  const sum = byId('routerStatusSummary');
+  if (!sum || !st) return;
+  const gList = st.global_lobes || [];
+  if (!st.ready) {
+    sum.textContent = routerMode === 'scan'
+      ? t('尚未加载模型（加载模型后自动启用循环遍历探测路由）')
+      : t('尚未加载模型（加载模型后自动启用 3-bit KV 核心路由）');
+    return;
+  }
+  if (routerMode === 'scan') {
+    sum.textContent =
+      t('共 ', 2) + gList.length + t(' 个全局记忆分类 · 并发加载 ', 3) + routerScanBatchSize +
+      t(' 个/批 · 探测思考：', 3) + getScanThinkingLabel(routerScanThinkingLevel) +
+      t(' · 切批自动卸载旧区块', 1);
+  } else {
+    const rl = st.router_lobe || {};
+    sum.textContent =
+      t('已索引 ', 2) + gList.length + t(' 个全局记忆分类 · ', 3) +
+      (rl.kv_bits || 3) + t('-bit 全量 KV · 空闲 ', 3) + (st.idle_unload_seconds || 0) + t('s 自动卸载', 1);
+  }
+}
+
+async function setRouterMode(mode) {
+  const nextMode = mode === 'scan' ? 'scan' : 'kv';
+  if (routerBusy) {
+    showToast(t('当前正在执行路由对话，请等待完成后再切换模式'), true);
+    return;
+  }
+  routerMode = nextMode;
+  syncRouterModeUI();
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ router_mode: nextMode }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showToast(nextMode === 'scan' ? t('✓ 已切换为「循环遍历探测路由」模式') : t('✓ 已切换为「默认 3-bit KV 核心路由」模式'));
+  } catch (err) {
+    showToast(t('保存路由模式失败: ', 2) + err.message, true);
+  }
+}
+
+function openRouterScanSettingsModal() {
+  const lvlSel = byId('scanThinkingLevelSelect');
+  const batchSel = byId('scanBatchSizeSelect');
+  if (lvlSel) lvlSel.value = routerScanThinkingLevel || 'off';
+  if (batchSel) batchSel.value = String(routerScanBatchSize || 1);
+  const modal = byId('routerScanSettingsModal');
+  if (modal) modal.classList.add('open');
+}
+
+function closeRouterScanSettingsModal() {
+  const modal = byId('routerScanSettingsModal');
+  if (modal) modal.classList.remove('open');
+}
+
+async function saveRouterScanSettings() {
+  const lvlSel = byId('scanThinkingLevelSelect');
+  const batchSel = byId('scanBatchSizeSelect');
+  const nextLvl = lvlSel ? lvlSel.value : 'off';
+  const nextBatch = Math.max(1, Math.min(3, parseInt(batchSel ? batchSel.value : '1', 10) || 1));
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        router_mode: routerMode,
+        router_scan_thinking_level: nextLvl,
+        router_scan_batch_size: nextBatch,
+      }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const out = await res.json();
+    routerScanThinkingLevel = out.router_scan_thinking_level || nextLvl;
+    routerScanBatchSize = out.router_scan_batch_size || nextBatch;
+    syncRouterModeUI();
+    closeRouterScanSettingsModal();
+    showToast(t('✓ 循环路由设置已保存（并发 ', 2) + routerScanBatchSize + t(' 个/批 · ', 3) + getScanThinkingLabel(routerScanThinkingLevel) + t('）', 1));
+  } catch (err) {
+    showToast(t('保存循环路由设置失败: ', 2) + err.message, true);
+  }
+}
 
 function loadRouterSessions() {
   try {
@@ -6457,7 +7208,7 @@ function loadRouterSessions() {
     routerSessions = [];
   }
   if (!routerSessions.length) {
-    routerSessions = [{ id: 'rs_' + Date.now(), title: '全局记忆路由会话', updatedAt: Date.now(), messages: [] }];
+    routerSessions = [{ id: 'rs_' + Date.now(), title: t('全局记忆路由会话'), updatedAt: Date.now(), messages: [] }];
   }
   activeRouterSessionId = routerSessions[0].id;
 }
@@ -6490,12 +7241,12 @@ function renderRouterSessionList() {
     const sid = attrStr(s.id);
     row.innerHTML =
       '<div class="session-main">' +
-        '<div class="session-name">' + escHtml(s.title || '路由会话') + '</div>' +
-        '<div class="session-meta">' + turns + ' 轮对话</div>' +
+        '<div class="session-name">' + escHtml(s.title || t('路由会话')) + '</div>' +
+        '<div class="session-meta">' + turns + t(' 轮对话</div>', 3) +
       '</div>' +
       '<div class="session-acts">' +
-        '<button class="icon-btn" type="button" title="重命名" onclick="event.stopPropagation();renameRouterSession(\'' + sid + '\')">✏️</button>' +
-        '<button class="icon-btn" type="button" title="删除" onclick="event.stopPropagation();deleteRouterSession(\'' + sid + '\')">🗑️</button>' +
+        t('<button class="icon-btn" type="button" title="重命名" onclick="event.stopPropagation();renameRouterSession(\'', 3) + sid + '\')">✏️</button>' +
+        t('<button class="icon-btn" type="button" title="删除" onclick="event.stopPropagation();deleteRouterSession(\'', 3) + sid + '\')">🗑️</button>' +
       '</div>';
     row.onclick = () => {
       activeRouterSessionId = s.id;
@@ -6509,7 +7260,7 @@ function renderRouterSessionList() {
 function renameRouterSession(id) {
   const s = routerSessions.find(x => x.id === id);
   if (!s) return;
-  const next = prompt('重命名路由会话：', s.title || '');
+  const next = prompt(t('重命名路由会话：'), s.title || '');
   if (next === null || !next.trim()) return;
   s.title = next.trim();
   saveRouterSessions();
@@ -6564,7 +7315,7 @@ function autoGrowRouterInput() {
 }
 
 function createRouterSession() {
-  const s = { id: 'rs_' + Date.now(), title: '新的路由会话', updatedAt: Date.now(), messages: [] };
+  const s = { id: 'rs_' + Date.now(), title: t('新的路由会话'), updatedAt: Date.now(), messages: [] };
   routerSessions.unshift(s);
   activeRouterSessionId = s.id;
   saveRouterSessions();
@@ -6580,28 +7331,17 @@ function clearRouterContext() {
   saveRouterSessions();
   renderRouterSessionList();
   restoreRouterTranscript();
-  showToast('✓ 已清空当前路由对话历史');
+  showToast(t('✓ 已清空当前路由对话历史'));
 }
 
 function restoreRouterTranscript() {
   const box = byId('routerMessages');
   const s = getActiveRouterSession();
   const titleEl = byId('routerSessionTitle');
-  if (titleEl && s) titleEl.textContent = s.title || '全局记忆路由会话';
+  if (titleEl && s) titleEl.textContent = s.title || t('全局记忆路由会话');
   if (!box) return;
   box.innerHTML = '';
   if (!s || !s.messages || !s.messages.length) {
-    const empty = document.createElement('div');
-    empty.className = 'msg assistant';
-    empty.style.maxWidth = '92%';
-    empty.innerHTML =
-      '<div style="font-weight:700;font-size:15px;margin-bottom:8px;color:var(--violet);">🧭 核心路由记忆（3-bit 全量 KV · 自动路由与记忆中心）</div>' +
-      '<ul class="md-list" style="margin:0;color:var(--ink-2);font-size:13.5px;line-height:1.75;">' +
-        '<li><b>事实陈述自动归档</b>：直接说一条事实（如「有人欠了我们家 9 万块钱」），核心路由会自动查重并匹配或新建全局分类存入（带时间戳）。</li>' +
-        '<li><b>跨项目自动多块查询</b>：无需手动选区块，提问时自动识别并挂载一个或多个全局记忆分类后深度回答。</li>' +
-        '<li><b>精准增删改与空闲卸载</b>：按精确分类 ID 更新/删除单条记忆，空闲分类按设定超时自动卸载释放内存。</li>' +
-      '</ul>';
-    box.appendChild(empty);
     updateRouterScrollNavBar();
     return;
   }
@@ -6621,7 +7361,7 @@ function restoreRouterTranscript() {
         const det = document.createElement('details');
         det.className = 'thought-box';
         const sum = document.createElement('summary');
-        sum.textContent = '💭 核心路由与思考过程（' + m.thinking.length + ' 字）';
+        sum.textContent = t('💭 核心路由与思考过程（', 2) + m.thinking.length + t(' 字）', 1);
         const bodyT = document.createElement('div');
         bodyT.className = 'thought-body';
         bodyT.textContent = m.thinking;
@@ -6643,36 +7383,35 @@ async function refreshRouterStatus() {
     const res = await fetch('/api/router/status');
     if (!res.ok) return;
     const st = await res.json();
-    const sum = byId('routerStatusSummary');
+    lastRouterStatusSnapshot = st;
+    if (st.router_mode === 'kv' || st.router_mode === 'scan') {
+      routerMode = st.router_mode;
+    }
+    if (st.router_scan_thinking_level) {
+      routerScanThinkingLevel = st.router_scan_thinking_level;
+    }
+    if (st.router_scan_batch_size) {
+      routerScanBatchSize = Math.max(1, Math.min(3, parseInt(st.router_scan_batch_size, 10) || 1));
+    }
     const pills = byId('routerLoadedPills');
     const mChip = byId('routerModelChip');
-    const gList = st.global_lobes || [];
     const loaded = st.loaded_global_lobes || [];
     if (mChip) {
       const dm = st.default_router_model_name || st.default_router_model_id || '';
-      mChip.textContent = dm ? '🤖 默认路由模型: ' + shortModelTag(dm) : '🤖 路由模型: 跟随当前模型（点此设置）';
+      mChip.textContent = dm ? t('🤖 默认路由模型: ', 2) + shortModelTag(dm) : t('🤖 路由模型: 跟随当前模型（点此设置）');
     }
-    if (sum) {
-      if (!st.ready) {
-        sum.textContent = '尚未加载模型（加载模型后自动启用 3-bit KV 核心路由）';
-      } else {
-        const rl = st.router_lobe || {};
-        sum.textContent =
-          '已索引 ' + gList.length + ' 个全局记忆分类 · ' +
-          (rl.kv_bits || 3) + '-bit 全量 KV · 空闲 ' + (st.idle_unload_seconds || 0) + 's 自动卸载';
-      }
-    }
+    syncRouterModeUI();
     if (pills) {
       pills.innerHTML = '';
       if (!loaded.length) {
-        pills.innerHTML = '<span class="hint">当前无驻留内存分类（提问时按需自动加载）</span>';
+        pills.innerHTML = t('<span class="hint">当前无驻留内存分类（提问时按需自动加载）</span>');
       } else {
         loaded.forEach(item => {
           const sp = document.createElement('span');
           sp.className = 'tag green';
           const rem = item.unload_in_seconds !== null && item.unload_in_seconds !== undefined
-            ? ' · ' + Math.ceil(item.unload_in_seconds) + 's后卸载' : '';
-          sp.textContent = '🔥 ' + item.name + ' (' + item.num_engrams + '条' + rem + ')';
+            ? ' · ' + Math.ceil(item.unload_in_seconds) + t('s后卸载', 1) : '';
+          sp.textContent = '🔥 ' + item.name + ' (' + item.num_engrams + t('条', 3) + rem + ')';
           pills.appendChild(sp);
         });
       }
@@ -6685,11 +7424,11 @@ async function syncCoreRouterCatalog() {
     const res = await fetch('/api/router/sync', { method: 'POST' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const out = await res.json();
-    showToast('✓ 核心路由目录同步完成（已索引 ' + (out.global_count || 0) + ' 个全局记忆分类至 3-bit KV）');
+    showToast(t('✓ 核心路由目录同步完成（已索引 ', 2) + (out.global_count || 0) + t(' 个全局记忆分类至 3-bit KV）', 1));
     await refreshRouterStatus();
     await refreshStatus();
   } catch (err) {
-    showToast('同步路由目录失败: ' + err.message, true);
+    showToast(t('同步路由目录失败: ', 2) + err.message, true);
   }
 }
 
@@ -6714,11 +7453,11 @@ async function unloadIdleRouterLobes() {
         if (d.unloaded && d.unloaded.length) unloaded.push(item.name);
       }
     }
-    showToast(unloaded.length ? '💤 已卸载内存中的全局分类：' + unloaded.join('、') : '当前没有需要卸载的内存分类');
+    showToast(unloaded.length ? t('💤 已卸载内存中的全局分类：', 2) + unloaded.join(t('、')) : t('当前没有需要卸载的内存分类'));
     await refreshRouterStatus();
     await refreshStatus();
   } catch (err) {
-    showToast('卸载失败: ' + err.message, true);
+    showToast(t('卸载失败: ', 2) + err.message, true);
   }
 }
 
@@ -6757,9 +7496,12 @@ async function sendRouterChat() {
   const botEl = document.createElement('div');
   botEl.className = 'msg assistant';
 
+  const isScanMode = routerMode === 'scan';
   const stepStrip = document.createElement('div');
   stepStrip.className = 'router-step-strip';
-  const stepLabels = ['① 3-bit路由挂载', '② 语义/分类分析', '③ 查重/挂载分类', '④ 实时执行输出'];
+  const stepLabels = isScanMode
+    ? [t('① 逐类循环探测'), t('② 汇总意图判定'), t('③ 挂载命中分类'), t('④ 实时执行输出')]
+    : [t('① 3-bit路由挂载'), t('② 语义/分类分析'), t('③ 查重/挂载分类'), t('④ 实时执行输出')];
   const stepEls = stepLabels.map((lbl, i) => {
     const sp = document.createElement('span');
     sp.className = 'router-step-chip' + (i === 0 ? ' active' : '');
@@ -6780,7 +7522,9 @@ async function sendRouterChat() {
   const dotEl = document.createElement('span');
   dotEl.className = 'pulse-dot';
   const badgeTxtEl = document.createElement('span');
-  badgeTxtEl.textContent = '🧭 正在启动 3-bit 全量 KV 核心路由记忆…';
+  badgeTxtEl.textContent = isScanMode
+    ? t('🔄 正在启动循环遍历探测路由（并发 ', 2) + routerScanBatchSize + t(' · ', 3) + getScanThinkingLabel(routerScanThinkingLevel) + t('）…', 1)
+    : t('🧭 正在启动 3-bit 全量 KV 核心路由记忆…');
   const timerEl = document.createElement('span');
   timerEl.style.marginLeft = 'auto';
   timerEl.style.fontFamily = 'ui-monospace,monospace';
@@ -6795,7 +7539,7 @@ async function sendRouterChat() {
   thinkDet.open = true;
   thinkDet.style.display = 'none';
   const thinkSum = document.createElement('summary');
-  thinkSum.textContent = '💭 核心路由与思考过程（实时流式输出中…）';
+  thinkSum.textContent = t('💭 核心路由与思考过程（实时流式输出中…）');
   const thinkBody = document.createElement('div');
   thinkBody.className = 'thought-body';
   thinkDet.appendChild(thinkSum);
@@ -6830,11 +7574,13 @@ async function sendRouterChat() {
   let accThink = '';
   let routeBadge = badgeTxtEl.textContent;
   const actionLabels = {
-    query: '检索查询',
-    add_memory: '自动归档记忆',
-    create_lobe: '新建全局分类',
-    update_memory: '精准更新记忆',
-    delete_memory: '精准删除记忆',
+    chat: t('对话回答'),
+    query: t('检索查询'),
+    add_memory: t('自动归档记忆'),
+    create_lobe: t('新建全局分类'),
+    update_memory: t('精准更新记忆'),
+    delete_memory: t('精准删除记忆'),
+    move_memory: t('移动/重归类记忆'),
   };
   try {
     const tSel = byId('routerThinkingSelect');
@@ -6846,6 +7592,9 @@ async function sendRouterChat() {
         message: text,
         history,
         thinking_level: tSel ? tSel.value : 'low',
+        routing_mode: routerMode,
+        scan_thinking_level: routerScanThinkingLevel,
+        scan_batch_size: routerScanBatchSize,
       }),
     });
     if (!res.ok) {
@@ -6867,25 +7616,57 @@ async function sendRouterChat() {
         const stickBottom = isRouterNearBottom();
         if (evt.router_stage === 'switching_model') {
           setActiveStep(0);
-          routeBadge = evt.message || '🔄 正在自动切换至全局记忆路由默认模型…';
+          routeBadge = evt.message || t('🔄 正在自动切换至全局记忆路由默认模型…');
           badgeTxtEl.textContent = routeBadge;
         } else if (evt.router_stage === 'syncing') {
           setActiveStep(0);
-          routeBadge = evt.message || '🧭 正在挂载 3-bit KV 核心路由记忆…';
+          routeBadge = evt.message || t('🧭 正在挂载 3-bit KV 核心路由记忆…');
           badgeTxtEl.textContent = routeBadge;
+        } else if (evt.router_stage === 'scanning') {
+          setActiveStep(0);
+          routeBadge = evt.message || t('🔄 正在执行逐类循环探测…');
+          badgeTxtEl.textContent = routeBadge;
+          if (Array.isArray(evt.loaded_batch_names)) {
+            const livePills = byId('routerLoadedPills');
+            if (livePills) {
+              livePills.innerHTML = '';
+              if (!evt.loaded_batch_names.length) {
+                livePills.innerHTML = t('<span class="hint">循环探测切批卸载中…</span>');
+              } else {
+                evt.loaded_batch_names.forEach(bName => {
+                  const sp = document.createElement('span');
+                  sp.className = 'tag green';
+                  sp.textContent = '🔄 ' + bName + t('（探测中）', 1);
+                  livePills.appendChild(sp);
+                });
+              }
+            }
+          }
         } else if (evt.router_stage === 'routing') {
           setActiveStep(1);
-          routeBadge = evt.message || '🧠 正在分析语句意图并匹配全局记忆分类…';
+          routeBadge = evt.message || t('🧠 正在分析语句意图并匹配全局记忆分类…');
           badgeTxtEl.textContent = routeBadge;
         } else if (evt.router_stage === 'routed') {
           setActiveStep(2);
           const names = (evt.target_lobe_names || []).join(' + ');
-          const actTxt = actionLabels[evt.action] || evt.action || '路由';
-          routeBadge = '🧭 判定动作：' + actTxt +
-            (names ? ' · 命中分类：【' + names + '】' : (evt.new_lobe_name ? ' · 自动建分类：【' + evt.new_lobe_name + '】' : (evt.missing_category_name ? ' · 未命中分类：' + evt.missing_category_name : '')));
+          const actTxt = actionLabels[evt.action] || evt.action || t('路由');
+          const storeTxt = evt.store_memory
+            ? (evt.store_lobe_name
+                ? t(' · 同步记录：【', 2) + evt.store_lobe_name + t('】', 1)
+                : (evt.new_lobe_name ? t(' · 自动建类记录：【', 2) + evt.new_lobe_name + t('】', 1) : t(' · 同步记录有价值信息')))
+            : '';
+          routeBadge = t('🧭 判定动作：', 2) + actTxt +
+            (names
+              ? t(' · 命中分类：【', 2) + names + t('】', 1)
+              : (evt.action === 'chat'
+                  ? t(' · 未命中历史分类（直接对话）')
+                  : (evt.new_lobe_name
+                      ? t(' · 自动建分类：【', 2) + evt.new_lobe_name + t('】', 1)
+                      : (evt.missing_category_name ? t(' · 未命中分类：', 2) + evt.missing_category_name : '')))) +
+            storeTxt;
           badgeTxtEl.textContent = routeBadge;
-        } else if (evt.router_stage === 'checking_existing' || evt.router_stage === 'writing') {
-          setActiveStep(3);
+        } else if (evt.router_stage === 'checking_existing' || evt.router_stage === 'composing' || evt.router_stage === 'writing' || evt.router_stage === 'memorized' || evt.router_stage === 'updating' || evt.router_stage === 'memory_updated') {
+          setActiveStep(2);
           routeBadge = evt.message || routeBadge;
           badgeTxtEl.textContent = routeBadge;
         } else if (evt.router_stage === 'loaded') {
@@ -6893,13 +7674,17 @@ async function sendRouterChat() {
           const names = (evt.target_lobe_names || []).join(' + ');
           const newly = (evt.newly_loaded || []).length;
           const already = (evt.already_loaded || []).length;
-          routeBadge = '⚡ 已挂载分类：【' + names + '】（新加载 ' + newly + ' · 复用缓存 ' + already + '），正在流式生成回答…';
+          routeBadge = t('⚡ 已挂载分类：【', 2) + names + t('】（新加载 ', 3) + newly + t(' · 复用缓存 ', 3) + already + t('），正在流式生成回答…', 1);
+          badgeTxtEl.textContent = routeBadge;
+        } else if (evt.router_stage === 'answering') {
+          setActiveStep(3);
+          routeBadge = evt.message || t('💬 正在流式生成回答…');
           badgeTxtEl.textContent = routeBadge;
         }
         if (evt.thinking_delta) {
           accThink += evt.thinking_delta;
           thinkDet.style.display = 'block';
-          thinkSum.textContent = '💭 核心路由与思考过程（实时流式 · ' + accThink.length + ' 字）';
+          thinkSum.textContent = t('💭 核心路由与思考过程（实时流式 · ', 2) + accThink.length + t(' 字）', 1);
           thinkBody.textContent = accThink;
           thinkBody.scrollTop = thinkBody.scrollHeight || 0;
         }
@@ -6910,6 +7695,29 @@ async function sendRouterChat() {
         }
         if (evt.done) {
           setActiveStep(4);
+          const rr = evt.router_result || {};
+          if (rr.action === 'chat') {
+            const parts = [t('💬 判定动作：对话回答')];
+            const rNames = (rr.target_lobe_names || []).join(' + ');
+            if (rNames) parts.push(t('检索分类：【', 2) + rNames + t('】', 1));
+            else parts.push(t('无匹配记忆'));
+            if (rr.stored_memory && rr.stored_memory.lobe_name) {
+              if (rr.stored_memory.duplicate) {
+                parts.push(t('已有相同记忆：【', 2) + rr.stored_memory.lobe_name + t('】', 1));
+              } else {
+                parts.push(t('已自动记录至：【', 2) + rr.stored_memory.lobe_name + t('】', 1));
+              }
+            }
+            routeBadge = parts.join(' · ');
+            badgeTxtEl.textContent = routeBadge;
+          } else if (rr.action === 'move_memory' && rr.ok && rr.source_lobe_name && rr.lobe_name) {
+            routeBadge = t('📦 判定动作：移动/重归类记忆 · 【', 2) + rr.source_lobe_name + ' → ' + rr.lobe_name + t('】', 1);
+            badgeTxtEl.textContent = routeBadge;
+          } else if (rr.ok === false) {
+            const actTxt = actionLabels[rr.action] || rr.action || t('路由');
+            routeBadge = t('⚠️ 未执行：', 2) + actTxt;
+            badgeTxtEl.textContent = routeBadge;
+          }
         }
         if (stickBottom) scrollRouterToBottom();
         else updateRouterScrollNavBar();
@@ -6917,7 +7725,7 @@ async function sendRouterChat() {
     }
   } catch (err) {
     if (err.name !== 'AbortError') {
-      accText += (accText ? '\n\n' : '') + '⚠️ 核心路由执行失败：' + err.message;
+      accText += (accText ? '\n\n' : '') + t('⚠️ 核心路由执行失败：', 3) + err.message;
       paintMarkdown(bodyEl, accText);
     }
   } finally {
@@ -6929,12 +7737,12 @@ async function sendRouterChat() {
     if (stopBtn) stopBtn.style.display = 'none';
     badgeEl.className = 'router-route-badge';
     if (dotEl.parentNode) dotEl.parentNode.removeChild(dotEl);
-    timerEl.textContent = '耗时 ' + totalSec + 's';
+    timerEl.textContent = t('耗时 ', 2) + totalSec + 's';
     if (accThink) {
-      thinkSum.textContent = '💭 核心路由与思考过程（' + accThink.length + ' 字 · ' + totalSec + 's）';
+      thinkSum.textContent = t('💭 核心路由与思考过程（', 2) + accThink.length + t(' 字 · ', 3) + totalSec + t('s）', 1);
       thinkDet.open = false;
     }
-    const finalBadge = routeBadge + ' · 耗时 ' + totalSec + 's';
+    const finalBadge = routeBadge + t(' · 耗时 ', 3) + totalSec + 's';
     s.messages.push({ role: 'assistant', content: accText, thinking: accThink, routeBadge: finalBadge });
     s.updatedAt = Date.now();
     saveRouterSessions();
@@ -6960,9 +7768,9 @@ async function refreshSettingsView() {
     const sel = byId('settingsRouterModelSelect');
     if (sel) {
       sel.innerHTML = '';
-      sel.add(new Option('（不固定，跟随当前已加载模型）', '', false, !st.default_router_model_id));
+      sel.add(new Option(t('（不固定，跟随当前已加载模型）'), '', false, !st.default_router_model_id));
       (cachedModels || []).forEach(m => {
-        const tag = m.is_loaded ? ' [当前运行]' : '';
+        const tag = m.is_loaded ? t(' [当前运行]') : '';
         const selected = !!(st.default_router_model_id && (m.model_id === st.default_router_model_id || m.path === st.default_router_model_path));
         sel.add(new Option(m.name + ' (' + m.disk_gb + 'GB)' + tag, m.model_id, false, selected));
       });
@@ -6975,15 +7783,20 @@ async function refreshSettingsView() {
     if (concInp) concInp.value = String(st.max_concurrency || 1);
     const noteInp = byId('settingsStorageNote');
     if (noteInp) noteInp.value = st.router_storage_note || '';
+    renderExperimentalSettings(!!st.experimental_index_modes);
+    renderRouterStorageFormat(st);
+    renderVerificationSetting(!!st.memory_verification_enabled);
+    const langSel = byId('settingsUiLanguage');
+    if (langSel) langSel.value = UI_LANG;
 
     const badge = byId('settingsModelStatusBadge');
     if (badge) {
-      const curName = data.active_model_name || '未加载';
-      const defName = data.default_router_model_name || st.default_router_model_id || '跟随当前模型';
-      badge.textContent = '当前运行: ' + shortModelTag(curName) + ' · 默认路由: ' + shortModelTag(defName);
+      const curName = data.active_model_name || t('未加载');
+      const defName = data.default_router_model_name || st.default_router_model_id || t('跟随当前模型');
+      badge.textContent = t('当前运行: ', 2) + shortModelTag(curName) + t(' · 默认路由: ', 3) + shortModelTag(defName);
     }
     const gCnt = byId('stSetGlobalCnt');
-    if (gCnt) gCnt.textContent = String(storage.global_lobe_count || 0) + ' 个';
+    if (gCnt) gCnt.textContent = String(storage.global_lobe_count || 0) + t(' 个', 1);
     const gMb = byId('stSetGlobalMb');
     if (gMb) gMb.textContent = (storage.global_disk_mb || 0) + ' MB';
     const rMb = byId('stSetRouterMb');
@@ -6993,6 +7806,368 @@ async function refreshSettingsView() {
     const rPath = byId('settingsStorageRootPath');
     if (rPath) rPath.textContent = storage.state_root || st.state_root || '-';
   } catch (e) {}
+}
+
+function renderExperimentalSettings(on) {
+  const chk = byId('settingsExperimentalModes');
+  if (chk) chk.checked = !!on;
+  const badge = byId('settingsExpBadge');
+  if (badge) {
+    badge.textContent = on ? t('实验性索引架构：已开启') : t('全部关闭');
+    badge.className = 'tag ' + (on ? 'amber' : 'blue');
+  }
+  if (cachedState) cachedState.experimental_index_modes = !!on;
+}
+
+/* Default storage format for categories the global router creates by itself.
+   Reuses the create/edit form's own dropdown, K/V block and reader, so the two
+   stay in step (including the experimental-architecture gate). */
+function renderRouterStorageFormat(st) {
+  const cfg = st || {};
+  renderIndexModeOptions('settingsRouterIndexMode', cfg.router_default_index_mode || 'hidden_ms');
+  const budget = byId('settingsRouterSlotBudget');
+  if (budget) budget.value = String(cfg.router_default_slot_budget || 57344);
+  const policy = byId('settingsRouterCompilePolicy');
+  if (policy) policy.value = cfg.router_default_compile_policy || 'uncapped';
+  const bits = byId('settingsRouterKvBits');
+  if (bits) bits.value = String(cfg.router_default_kv_bits || 3);
+  syncPolicyBudgetUI('settingsRouterCompilePolicy', 'settingsRouterSlotBudget');
+  syncIndexModeUI('settingsRouterIndexMode', 'settingsRouterKvWrap', 'settingsRouterModeHint');
+  const badge = byId('settingsRouterFmtBadge');
+  if (badge) {
+    const sel = byId('settingsRouterIndexMode');
+    const mode = (sel && sel.value) || cfg.router_default_index_mode || 'hidden_ms';
+    const meta = INDEX_MODE_META[mode] || INDEX_MODE_META.hidden_ms;
+    badge.textContent = meta.short + (mode === 'kv_budget'
+      ? ' · ' + policyLabel(cfg.router_default_compile_policy || 'uncapped') + ' · ' + String(cfg.router_default_kv_bits || 3) + '-bit'
+      : '');
+    badge.className = 'tag ' + meta.cls;
+  }
+}
+
+async function saveRouterStorageFormat() {
+  const opts = readSlotOpts('settingsRouterSlotBudget', 'settingsRouterCompilePolicy', 'settingsRouterIndexMode', 'settingsRouterKvBits');
+  const payload = {
+    router_default_index_mode: opts.index_mode || 'hidden_ms',
+    router_default_compile_policy: opts.compile_policy || 'uncapped',
+  };
+  if (opts.slot_budget) payload.router_default_slot_budget = opts.slot_budget;
+  if (opts.kv_bits) payload.router_default_kv_bits = opts.kv_bits;
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    renderRouterStorageFormat(out);
+    showToast(t('✓ 已保存默认存储格式：全局记忆路由之后新建的记忆分类都将采用该格式（已有分类不变）'));
+    await refreshSettingsView();
+  } catch (err) {
+    showToast(t('保存默认存储格式失败: ', 2) + err.message, true);
+  }
+}
+
+async function saveExperimentalSettings() {
+  const chk = byId('settingsExperimentalModes');
+  const on = chk ? !!chk.checked : false;
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ experimental_index_modes: on }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    renderExperimentalSettings(on);
+    await refreshSettingsView();
+    showToast(on
+      ? t('🧪 已开启实验性索引架构模式：创建/编辑记忆分类时可选融合精排与 2-bit Key 精排')
+      : t('✓ 已关闭实验性索引架构模式：仅保留全隐藏层与全量 K/V 两种正式架构'));
+    await refreshStatus();
+  } catch (err) {
+    showToast(t('保存实验性设置失败: ', 2) + err.message, true);
+  }
+}
+
+/* =====================================================================
+   15d. Memory Verification (记忆校验): AI Agent pass + manual pass
+   ===================================================================== */
+let verifySummary = null;
+let verifyBadgeTs = 0;
+let verifyAgentCursor = '';
+let verifyManualCursor = '';
+
+function toggleVerifyMenu() {
+  const grp = byId('navVerifyGroup');
+  if (!grp) return;
+  const collapsed = grp.className.indexOf('collapsed') >= 0;
+  grp.className = 'rail-group' + (collapsed ? '' : ' collapsed');
+  if (collapsed && currentView !== 'verify_agent' && currentView !== 'verify_manual') switchView('verify_agent');
+}
+
+function renderVerificationSetting(on) {
+  const chk = byId('settingsMemoryVerification');
+  if (chk) chk.checked = !!on;
+  const badge = byId('settingsVerifyBadge');
+  if (badge) {
+    badge.textContent = on ? t('已开启') : t('未开启');
+    badge.className = 'tag ' + (on ? 'green' : 'blue');
+  }
+  if (cachedState) cachedState.memory_verification_enabled = !!on;
+  ['verifyDisabledBannerAgent', 'verifyDisabledBannerManual'].forEach(id => {
+    const el = byId(id);
+    if (el) el.style.display = on ? 'none' : 'block';
+  });
+}
+
+async function saveVerificationSetting(forceOn) {
+  const chk = byId('settingsMemoryVerification');
+  const on = (forceOn === true) ? true : (chk ? !!chk.checked : false);
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ memory_verification_enabled: on }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    renderVerificationSetting(on);
+    showToast(on
+      ? t('🛡️ 已开启记忆校验：之后本地小模型写入或更新的记忆都会标记为未确认')
+      : t('✓ 已关闭记忆校验：新写入的记忆不再标记未确认（已有未确认记忆仍可人工处理）'));
+    if (currentView === 'verify_agent') refreshVerifyAgentView();
+    if (currentView === 'verify_manual') refreshVerifyManualView();
+  } catch (err) {
+    showToast(t('保存记忆校验设置失败: ', 2) + err.message, true);
+  }
+}
+
+function verifyCategoryLabel(c) {
+  return (c.project_name ? t('📌 项目「', 2) + c.project_name + t('」', 1) : '🗂️ ' + c.category_name) +
+    (c.project_name && c.project_name !== c.category_name ? ' · ' + c.category_name : '') +
+    ' (' + c.category_id + ')';
+}
+
+function fillVerifyCategorySelect(selId, allLabel) {
+  const sel = byId(selId);
+  if (!sel || !verifySummary) return;
+  const prev = sel.value;
+  sel.innerHTML = '';
+  sel.add(new Option(allLabel, '', false, !prev));
+  const pendingBy = {};
+  (verifySummary.pending_categories || []).forEach(p => { pendingBy[p.category_id] = p; });
+  (verifySummary.categories || []).forEach(c => {
+    const p = pendingBy[c.category_id];
+    const n = p ? ((p.unconfirmed || 0) + (p.manual || 0)) : 0;
+    sel.add(new Option(verifyCategoryLabel(c) + (n ? t(' · 未确认 ', 2) + n : ''), c.category_id, false, prev === c.category_id));
+  });
+}
+
+function renderVerifyBadge() {
+  const b = byId('navVerifyBadge');
+  if (!b || !verifySummary) return;
+  const totals = verifySummary.totals || {};
+  const n = (totals.unconfirmed || 0) + (totals.manual || 0);
+  b.textContent = String(n);
+  b.style.display = n > 0 ? 'inline-block' : 'none';
+  b.title = t('待 AI Agent 校验 ', 2) + (totals.unconfirmed || 0) + t(' 条 · 待人工校验 ', 3) + (totals.manual || 0) + t(' 条', 1);
+}
+
+async function fetchVerifySummary() {
+  try {
+    const res = await fetch('/api/verify/summary');
+    if (!res.ok) return null;
+    verifySummary = await res.json();
+    verifyBadgeTs = Date.now();
+    renderVerifyBadge();
+    renderVerificationSetting(!!verifySummary.enabled);
+    return verifySummary;
+  } catch (e) { return null; }
+}
+
+function maybeRefreshVerifyBadge() {
+  if (Date.now() - verifyBadgeTs > 15000) fetchVerifySummary();
+}
+
+function renderVerifyItem(it, editable) {
+  const wrap = document.createElement('div');
+  wrap.className = 'verify-item';
+  const projTag = it.project_name ? t('<span class="tag cyan">📌 项目：', 2) + escHtml(it.project_name) + '</span>' : '';
+  const stTag = it.verify_status === 'manual'
+    ? t('<span class="tag amber">🙋 待人工校验</span>')
+    : t('<span class="tag violet">🤖 待 AI Agent 校验</span>');
+  const head =
+    '<div class="verify-item-head">' +
+      '<b style="color:var(--ink);">' + escHtml(it.category_name) + '</b>' + projTag + stTag +
+      '<span>#' + it.memory_id + '</span>' +
+      t('<span>分类 ID: <code>', 3) + escHtml(it.category_id) + '</code></span>' +
+      t('<span>写入 ', 3) + escHtml(it.created_at || '-') + (it.updated_at && it.updated_at !== it.created_at ? t(' · 更新 ', 2) + escHtml(it.updated_at) : '') + '</span>' +
+    '</div>';
+  if (!editable) {
+    wrap.innerHTML = head + '<div class="verify-item-text">' + escHtml(it.raw_text) + '</div>';
+    return wrap;
+  }
+  const taId = 'vmText_' + attrStr(it.category_id) + '_' + it.memory_id;
+  wrap.innerHTML = head +
+    '<textarea id="' + taId + '" rows="3" style="width:100%;">' + escHtml(it.raw_text) + '</textarea>' +
+    '<div class="row">' +
+      t('<button class="primary xs" type="button">✅ 确认', 3) + '</button>' +
+      t('<button class="danger" type="button" style="padding:4px 9px;font-size:11.5px;">🗑️ 删除</button>', 3) +
+    '</div>';
+  const btns = wrap.querySelectorAll('button');
+  btns[0].onclick = () => submitManualVerify(it, 'confirm', taId, wrap);
+  btns[1].onclick = () => submitManualVerify(it, 'delete', taId, wrap);
+  return wrap;
+}
+
+async function submitManualVerify(it, decision, taId, rowEl) {
+  if (decision === 'delete' && !confirm(t('确定删除记忆「', 2) + it.category_name + t('」#', 3) + it.memory_id + t('？此操作不可恢复。', 1))) return;
+  const ta = byId(taId);
+  const body = { category_id: it.category_id, memory_id: it.memory_id, decision };
+  if (decision === 'confirm' && ta) {
+    const txt = ta.value.trim();
+    if (!txt) { showToast(t('确认后的记忆内容不能为空'), true); return; }
+    if (txt !== String(it.raw_text || '').trim()) body.content = txt;
+  }
+  try {
+    const res = await fetch('/api/verify/decision', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    if (rowEl && rowEl.parentNode) rowEl.parentNode.removeChild(rowEl);
+    showToast(decision === 'delete'
+      ? t('🗑️ 已删除记忆 #', 2) + it.memory_id
+      : t('✅ 已确认记忆 #', 2) + it.memory_id + (out.content_changed ? t('（已保存修正后的正文）') : '') + t('，未确认标识已移除', 1));
+    await fetchVerifySummary();
+    updateVerifyManualCount();
+  } catch (err) {
+    showToast(t('提交人工校验失败: ', 2) + err.message, true);
+  }
+}
+
+async function refreshVerifyAgentView() {
+  await fetchVerifySummary();
+  if (!verifySummary) return;
+  const totals = verifySummary.totals || {};
+  const u = byId('verifyCntUnconfirmed'); if (u) u.textContent = (totals.unconfirmed || 0) + t(' 条', 1);
+  const m = byId('verifyCntManual'); if (m) m.textContent = (totals.manual || 0) + t(' 条', 1);
+  const tag = byId('verifyAgentStateTag');
+  if (tag) {
+    tag.textContent = verifySummary.enabled ? t('记忆校验已开启') : t('记忆校验未开启');
+    tag.className = 'tag ' + (verifySummary.enabled ? 'green' : 'amber');
+  }
+  fillVerifyCategorySelect('verifyAgentCategory', t('🌐 全部分类（默认 · 不带分类）'));
+  await loadVerifyAgentPrompt();
+  await loadVerifyAgentList(true);
+}
+
+function onVerifyAgentScopeChange() {
+  loadVerifyAgentPrompt();
+  loadVerifyAgentList(true);
+}
+
+async function loadVerifyAgentPrompt() {
+  const sel = byId('verifyAgentCategory');
+  const sizeEl = byId('verifyAgentPageSize');
+  const size = Math.max(1, Math.min(50, parseInt((sizeEl && sizeEl.value) || '5', 10) || 5));
+  const q = '?page_size=' + size + (sel && sel.value ? '&category_id=' + encodeURIComponent(sel.value) : '');
+  try {
+    const res = await fetch('/api/verify/agent_prompt' + q);
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    const ta = byId('verifyAgentPrompt');
+    if (ta) ta.value = out.prompt || '';
+  } catch (err) {
+    showToast(t('生成 AI Agent 校验提示词失败: ', 2) + err.message, true);
+  }
+}
+
+async function copyVerifyAgentPrompt() {
+  await loadVerifyAgentPrompt();
+  const ta = byId('verifyAgentPrompt');
+  const txt = ta ? ta.value : '';
+  if (!txt) return;
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      ok = true;
+    }
+  } catch (e) {}
+  if (!ok && ta) {
+    try { ta.focus(); ta.select(); ok = document.execCommand('copy'); } catch (e) {}
+  }
+  showToast(ok
+    ? t('📋 已复制 AI Agent 校验提示词（含 memory_verify_list / memory_verify_update 的配合规则）')
+    : t('复制失败，请在下方文本框中手动全选复制'), !ok);
+}
+
+async function loadVerifyAgentList(reset) {
+  const box = byId('verifyAgentList');
+  const more = byId('verifyAgentMoreBtn');
+  if (!box) return;
+  if (reset) { verifyAgentCursor = ''; box.innerHTML = ''; }
+  const sel = byId('verifyAgentCategory');
+  const q = '?status=unconfirmed&page_size=10' +
+    (sel && sel.value ? '&category_id=' + encodeURIComponent(sel.value) : '') +
+    (verifyAgentCursor ? '&cursor=' + encodeURIComponent(verifyAgentCursor) : '');
+  try {
+    const res = await fetch('/api/verify/list' + q);
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    (out.items || []).forEach(it => box.appendChild(renderVerifyItem(it, false)));
+    if (!box.children.length) {
+      box.innerHTML = t('<div class="empty-note">当前范围内没有等待 AI Agent 校验的记忆。</div>');
+    }
+    verifyAgentCursor = out.next_cursor || '';
+    if (more) more.style.display = out.has_more ? 'inline-block' : 'none';
+    const lbl = byId('verifyAgentListLabel');
+    if (lbl) lbl.textContent = t('共 ', 2) + (out.total_pending || 0) + t(' 条（仅预览，确认请交给 AI Agent 或在人工校验中处理）', 1);
+  } catch (err) {
+    showToast(t('加载未确认记忆失败: ', 2) + err.message, true);
+  }
+}
+
+function updateVerifyManualCount() {
+  const tag = byId('verifyManualCountTag');
+  if (!tag || !verifySummary) return;
+  const totals = verifySummary.totals || {};
+  tag.textContent = t('待人工 ', 2) + (totals.manual || 0) + t(' · 待 AI ', 3) + (totals.unconfirmed || 0);
+}
+
+async function refreshVerifyManualView() {
+  await fetchVerifySummary();
+  fillVerifyCategorySelect('verifyManualCategory', t('🌐 全部分类'));
+  updateVerifyManualCount();
+  await loadVerifyManualList(true);
+}
+
+async function loadVerifyManualList(reset) {
+  const box = byId('verifyManualList');
+  const more = byId('verifyManualMoreBtn');
+  if (!box) return;
+  if (reset) { verifyManualCursor = ''; box.innerHTML = ''; }
+  const sel = byId('verifyManualCategory');
+  const stSel = byId('verifyManualStatus');
+  const q = '?status=' + encodeURIComponent((stSel && stSel.value) || 'manual') + '&page_size=20' +
+    (sel && sel.value ? '&category_id=' + encodeURIComponent(sel.value) : '') +
+    (verifyManualCursor ? '&cursor=' + encodeURIComponent(verifyManualCursor) : '');
+  try {
+    const res = await fetch('/api/verify/list' + q);
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    const empty = box.querySelector('.empty-note');
+    if (empty) box.removeChild(empty);
+    (out.items || []).forEach(it => box.appendChild(renderVerifyItem(it, true)));
+    if (!box.children.length) {
+      box.innerHTML = t('<div class="empty-note">当前筛选下没有需要人工校验的记忆。</div>');
+    }
+    verifyManualCursor = out.next_cursor || '';
+    if (more) more.style.display = out.has_more ? 'inline-block' : 'none';
+  } catch (err) {
+    showToast(t('加载人工校验列表失败: ', 2) + err.message, true);
+  }
 }
 
 async function saveHubSettings() {
@@ -7017,11 +8192,11 @@ async function saveHubSettings() {
     });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
-    showToast('✓ 已保存全局记忆路由模型与存储设置');
+    showToast(t('✓ 已保存全局记忆路由模型与存储设置'));
     await refreshSettingsView();
     await refreshRouterStatus();
   } catch (err) {
-    showToast('保存设置失败: ' + err.message, true);
+    showToast(t('保存设置失败: ', 2) + err.message, true);
   }
 }
 
@@ -7034,14 +8209,14 @@ async function applyDefaultRouterModelNow() {
     const out = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     showToast(out.switched
-      ? '✓ 已热切换至默认路由模型：' + out.model_name + ' (' + out.load_seconds + 's)'
-      : '✓ ' + (out.message || '当前已处于默认路由模型'));
+      ? t('✓ 已热切换至默认路由模型：', 2) + out.model_name + ' (' + out.load_seconds + 's)'
+      : '✓ ' + (out.message || t('当前已处于默认路由模型')));
     await fetchModelsList(false);
     await refreshStatus();
     await refreshSettingsView();
     await refreshRouterStatus();
   } catch (err) {
-    showToast('切换模型失败: ' + err.message, true);
+    showToast(t('切换模型失败: ', 2) + err.message, true);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -7070,9 +8245,9 @@ async function exportGlobalMemoryData() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    showToast('✓ 已导出备份文件：' + fname);
+    showToast(t('✓ 已导出备份文件：', 2) + fname);
   } catch (err) {
-    showToast('导出失败: ' + err.message, true);
+    showToast(t('导出失败: ', 2) + err.message, true);
   }
 }
 
@@ -7087,20 +8262,20 @@ async function onPickImportBundleFile(inputEl) {
     const txt = await file.text();
     const parsed = JSON.parse(txt);
     if (!parsed || !Array.isArray(parsed.lobes)) {
-      throw new Error('文件格式不合法，缺少 lobes 数组');
+      throw new Error(t('文件格式不合法，缺少 lobes 数组'));
     }
     pendingImportBundle = parsed;
     const lobeCnt = parsed.lobes.length;
     const engCnt = parsed.lobes.reduce((acc, lb) => acc + ((lb.engrams && lb.engrams.length) || 0), 0);
     if (prev) {
       prev.textContent =
-        '已就绪：' + file.name + ' · 包含 ' + lobeCnt + ' 个记忆分类、' + engCnt + ' 条带时间戳记忆' +
-        (parsed.exported_time_str ? '（导出于 ' + parsed.exported_time_str + '）' : '');
+        t('已就绪：', 2) + file.name + t(' · 包含 ', 3) + lobeCnt + t(' 个记忆分类、', 3) + engCnt + t(' 条带时间戳记忆', 3) +
+        (parsed.exported_time_str ? t('（导出于 ', 2) + parsed.exported_time_str + t('）', 1) : '');
     }
     if (btn) btn.disabled = false;
   } catch (err) {
-    if (prev) prev.textContent = '❌ 解析备份文件失败：' + err.message;
-    showToast('解析备份文件失败: ' + err.message, true);
+    if (prev) prev.textContent = t('❌ 解析备份文件失败：', 2) + err.message;
+    showToast(t('解析备份文件失败: ', 2) + err.message, true);
   }
 }
 
@@ -7122,14 +8297,14 @@ async function runImportMemoryBundle() {
     const out = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
     showToast(
-      '✓ 导入完成：新建 ' + out.created_lobes + ' 个分类 · 更新 ' + out.updated_lobes +
-      ' 个分类 · 导入 ' + out.imported_engrams + ' 条记忆（跳过重复 ' + out.skipped_duplicates + ' 条），已同步核心路由！'
+      t('✓ 导入完成：新建 ', 2) + out.created_lobes + t(' 个分类 · 更新 ', 3) + out.updated_lobes +
+      t(' 个分类 · 导入 ', 3) + out.imported_engrams + t(' 条记忆（跳过重复 ', 3) + out.skipped_duplicates + t(' 条），已同步核心路由！', 1)
     );
     await refreshSettingsView();
     await refreshStatus();
     await refreshRouterStatus();
   } catch (err) {
-    showToast('导入失败: ' + err.message, true);
+    showToast(t('导入失败: ', 2) + err.message, true);
   } finally {
     if (btn) btn.disabled = !pendingImportBundle;
   }
@@ -7144,7 +8319,13 @@ async function refreshMcpStatus() {
     if (epEl) epEl.textContent = data.mcp_url || '';
     const stTag = byId('mcpLiveStateTag');
     if (stTag) {
-      stTag.textContent = '并发上限 ' + data.max_concurrency + ' · 执行中 ' + data.in_flight_count + ' · 排队中 ' + data.queued_count;
+      stTag.textContent = t('并发上限 ', 2) + data.max_concurrency + t(' · 执行中 ', 3) + data.in_flight_count + t(' · 排队中 ', 3) + data.queued_count;
+    }
+    const at = data.async_tasks || {};
+    const asyncTag = byId('mcpAsyncStateTag');
+    if (asyncTag) {
+      const ttlMin = Math.round((at.result_ttl_seconds || 3600) / 60);
+      asyncTag.textContent = t('异步任务待执行 ', 2) + (at.pending_count || 0) + t(' · 已完成待取回 ', 3) + (at.unclaimed_count || 0) + t(' · 结果保留 ', 3) + ttlMin + t(' 分钟', 1);
     }
     const mcInp = byId('mcpMaxConcurrency');
     if (mcInp && document.activeElement !== mcInp) mcInp.value = String(data.max_concurrency || 1);
@@ -7161,17 +8342,17 @@ async function refreshMcpStatus() {
         card.innerHTML =
           '<div class="row" style="justify-content:space-between;">' +
             '<strong style="font-size:13.5px;">' + escHtml(c.name) + '</strong>' +
-            (c.installed ? '<span class="tag green">✅ 已注入</span>' : '<span class="tag">⚪ 未注入</span>') +
+            (c.installed ? t('<span class="tag green">✅ 已注入</span>') : t('<span class="tag">⚪ 未注入</span>')) +
           '</div>' +
           '<div style="font-size:12px;color:var(--ink-2);">' + escHtml(c.description) + '</div>' +
           '<div style="font-size:11px;color:var(--ink-3);font-family:ui-monospace,monospace;word-break:break-all;">' + escHtml(c.config_path) + '</div>' +
           '<pre class="mcp-pre">' + escHtml(c.preview || '') + '</pre>' +
           '<div class="row" style="justify-content:flex-end;">' +
             (c.installed
-              ? '<button class="danger" type="button" onclick="removeMcpClient(\'' + cid + '\')">🗑️ 移除注入</button>'
+              ? '<button class="danger" type="button" onclick="removeMcpClient(\'' + cid + t('\')">🗑️ 移除注入</button>', 1)
               : '') +
             '<button class="primary sm" type="button" onclick="injectMcpClient(\'' + cid + '\')">' +
-              (c.installed ? '🔄 更新注入配置' : '⚡ 一键自动注入') +
+              (c.installed ? t('🔄 更新注入配置') : t('⚡ 一键自动注入')) +
             '</button>' +
           '</div>';
         grid.appendChild(card);
@@ -7180,20 +8361,20 @@ async function refreshMcpStatus() {
 
     const cntEl = byId('mcpLogCountLabel');
     const calls = data.calls || [];
-    if (cntEl) cntEl.textContent = '共 ' + calls.length + ' 条记录（实时刷新）';
+    if (cntEl) cntEl.textContent = t('共 ', 2) + calls.length + t(' 条记录（实时刷新）', 1);
     const list = byId('mcpCallList');
     if (list) {
       list.innerHTML = '';
       if (!calls.length) {
-        list.innerHTML = '<div class="empty-note">暂无 MCP 调用记录。将上方配置一键注入到 Codex / Claude Code / 反重力后，AI 客户端的所有记忆调用、排队状态、思考过程与返回结果都会在此实时展示。</div>';
+        list.innerHTML = t('<div class="empty-note">暂无 MCP 调用记录。将上方配置一键注入到 Codex / Claude Code / 反重力后，AI 客户端的所有记忆调用、排队状态、思考过程与返回结果都会在此实时展示。</div>');
       } else {
         const statusMap = {
-          queued: ['⏳ 排队中', 'amber'],
-          waiting_lobe_lock: ['🔒 同分类排队等待', 'amber'],
-          routing: ['🧭 路由识别中', 'violet'],
-          running: ['⚡ 执行中', 'blue'],
-          completed: ['✅ 完成', 'green'],
-          failed: ['❌ 失败', 'red'],
+          queued: [t('⏳ 排队中'), 'amber'],
+          waiting_lobe_lock: [t('🔒 同分类排队等待'), 'amber'],
+          routing: [t('🧭 路由识别中'), 'violet'],
+          running: [t('⚡ 执行中'), 'blue'],
+          completed: [t('✅ 完成'), 'green'],
+          failed: [t('❌ 失败'), 'red'],
         };
         calls.forEach(c => {
           const item = document.createElement('div');
@@ -7201,16 +8382,16 @@ async function refreshMcpStatus() {
           item.className = 'mcp-call-item' + (active ? ' is-active' : '');
           const sm = statusMap[c.status] || [c.status, ''];
           const lobesTxt = (c.target_lobe_names || []).length
-            ? '命中分类：【' + c.target_lobe_names.join(' + ') + '】(' + (c.target_lobe_ids || []).join(', ') + ')'
-            : (c.action ? '动作：' + c.action : '等待路由');
+            ? t('命中分类：【', 2) + c.target_lobe_names.join(' + ') + t('】(', 3) + (c.target_lobe_ids || []).join(', ') + ')'
+            : (c.action ? t('动作：', 2) + c.action : t('等待路由'));
           const thinkHtml = c.thinking
-            ? '<details class="think-block"' + (active ? ' open' : '') + '><summary>💭 思考与路由过程 (' + c.thinking.length + ' 字)</summary><pre>' + escHtml(c.thinking) + '</pre></details>'
+            ? '<details class="think-block"' + (active ? ' open' : '') + t('><summary>💭 思考与路由过程 (', 3) + c.thinking.length + t(' 字)</summary><pre>', 3) + escHtml(c.thinking) + '</pre></details>'
             : '';
           const resHtml = c.error
             ? '<div class="mcp-call-body" style="color:var(--red);">❌ ' + escHtml(c.error) + '</div>'
             : (c.result
               ? '<div class="mcp-call-body">' + escHtml(c.result) + '</div>'
-              : '<div class="hint">等待返回结果…</div>');
+              : t('<div class="hint">等待返回结果…</div>'));
           item.innerHTML =
             '<div class="mcp-call-head">' +
               '<div class="row">' +
@@ -7219,9 +8400,9 @@ async function refreshMcpStatus() {
                 '<code>' + escHtml(c.tool_name) + '</code>' +
                 '<span style="color:var(--ink-2);">' + escHtml(lobesTxt) + '</span>' +
               '</div>' +
-              '<span class="hint">' + escHtml(c.created_time_str || '') + ' · 排队 ' + (c.queue_wait_ms || 0) + 'ms · 执行 ' + (c.exec_ms || 0) + 'ms</span>' +
+              '<span class="hint">' + escHtml(c.created_time_str || '') + t(' · 排队 ', 3) + (c.queue_wait_ms || 0) + t('ms · 执行 ', 3) + (c.exec_ms || 0) + 'ms</span>' +
             '</div>' +
-            '<div style="font-size:12.5px;font-weight:600;color:var(--ink);">📥 请求：' + escHtml(c.request_text || '') + '</div>' +
+            t('<div style="font-size:12.5px;font-weight:600;color:var(--ink);">📥 请求：', 3) + escHtml(c.request_text || '') + '</div>' +
             thinkHtml +
             resHtml;
           list.appendChild(item);
@@ -7244,10 +8425,10 @@ async function saveMcpSettings() {
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const out = await res.json();
-    showToast('✓ 已保存调度配置：并发数 ' + out.max_concurrency + ' · 空闲卸载 ' + out.idle_unload_seconds + 's');
+    showToast(t('✓ 已保存调度配置：并发数 ', 2) + out.max_concurrency + t(' · 空闲卸载 ', 3) + out.idle_unload_seconds + 's');
     await refreshMcpStatus();
   } catch (err) {
-    showToast('保存配置失败: ' + err.message, true);
+    showToast(t('保存配置失败: ', 2) + err.message, true);
   }
 }
 
@@ -7259,10 +8440,10 @@ async function injectMcpClient(clientId) {
     });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
-    showToast('✓ ' + (out.message || '注入成功'));
+    showToast('✓ ' + (out.message || t('注入成功')));
     await refreshMcpStatus();
   } catch (err) {
-    showToast('自动注入失败: ' + err.message, true);
+    showToast(t('自动注入失败: ', 2) + err.message, true);
   }
 }
 
@@ -7271,10 +8452,22 @@ async function removeMcpClient(clientId) {
     const res = await fetch('/api/mcp/clients/' + encodeURIComponent(clientId), { method: 'DELETE' });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
-    showToast('✓ ' + (out.message || '已移除配置'));
+    showToast('✓ ' + (out.message || t('已移除配置')));
     await refreshMcpStatus();
   } catch (err) {
-    showToast('移除失败: ' + err.message, true);
+    showToast(t('移除失败: ', 2) + err.message, true);
+  }
+}
+
+async function clearMcpTasks() {
+  try {
+    const res = await fetch('/api/mcp/tasks', { method: 'DELETE' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    showToast(t('✓ 已清除已完成的异步任务结果：', 2) + (data.removed || 0));
+    await refreshMcpStatus();
+  } catch (err) {
+    showToast(t('清除失败: ', 2) + err.message, true);
   }
 }
 
@@ -7282,10 +8475,10 @@ async function clearMcpLogs() {
   try {
     const res = await fetch('/api/mcp/logs', { method: 'DELETE' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    showToast('✓ 已清空历史 MCP 调用记录');
+    showToast(t('✓ 已清空历史 MCP 调用记录'));
     await refreshMcpStatus();
   } catch (err) {
-    showToast('清空失败: ' + err.message, true);
+    showToast(t('清空失败: ', 2) + err.message, true);
   }
 }
 
@@ -7334,6 +8527,7 @@ def create_app(
     v9_root = Path(state_root) if state_root is not None else runtime_paths.state_dir()
     core_router = CoreRouterManager()
     mcp_scheduler = MemoryRequestScheduler(v9_root)
+    set_ui_language(mcp_scheduler.ui_language)
     mcp_injector = McpClientInjector()
 
     model_registry = LocalModelRegistry(
@@ -7349,6 +8543,7 @@ def create_app(
     )
     if brain is not None:
         v9_engine = SubconsciousEngramEngine(brain, root_dir=v9_root)
+        v9_engine.memory_verification_enabled = bool(mcp_scheduler.memory_verification_enabled)
         if init_reg:
             v9_engine.current_model_id = init_reg.model_id
             v9_engine.current_model_name = init_reg.name
@@ -7356,6 +8551,20 @@ def create_app(
             core_router.ensure_router_lobe(v9_engine)
         except Exception:
             pass
+
+    def _sync_verification_flag() -> None:
+        """Mirror the Settings switch onto the engine (small-model writes read it from there)."""
+        if v9_engine is not None:
+            v9_engine.memory_verification_enabled = bool(mcp_scheduler.memory_verification_enabled)
+
+    def _sync_router_new_lobe_defaults() -> None:
+        """
+        Mirror the Settings storage-format card onto the router, which stamps it on
+        every memory category it creates by itself. Existing categories keep theirs.
+        """
+        core_router.set_new_lobe_defaults(mcp_scheduler.new_lobe_defaults())
+
+    _sync_router_new_lobe_defaults()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -7367,6 +8576,13 @@ def create_app(
                     await asyncio.wait_for(stop_ev.wait(), timeout=30.0)
                     break
                 except asyncio.TimeoutError:
+                    pass
+                # Expire finished async results nobody came back for, so an
+                # abandoned client cannot grow the task map without bound. This
+                # runs even with no model loaded and no idle unloading configured.
+                try:
+                    mcp_scheduler.purge_expired_async_tasks()
+                except Exception:
                     pass
                 idle_sec = mcp_scheduler.idle_unload_seconds
                 if idle_sec <= 0 or v9_engine is None:
@@ -7385,6 +8601,12 @@ def create_app(
             yield
         finally:
             stop_ev.set()
+            # Accepted memory tasks run detached from the request that submitted
+            # them, so shutdown has to stop them explicitly.
+            try:
+                await mcp_scheduler.cancel_pending_async_tasks()
+            except Exception:
+                pass
             task.cancel()
             try:
                 await task
@@ -7425,7 +8647,7 @@ def create_app(
         "/api/fs/roots", "/api/fs/list", "/api/fs/expand_all",
         "/api/fs/collect_dir", "/api/fs/restore",
         "/api/router/status",
-        "/api/mcp/status", "/api/mcp/settings", "/api/mcp/logs",
+        "/api/mcp/status", "/api/mcp/settings", "/api/mcp/logs", "/api/mcp/tasks",
         "/api/settings", "/api/settings/export", "/api/settings/apply_router_model",
         "/mcp",
         "/api/shutdown",
@@ -7440,8 +8662,12 @@ def create_app(
             return JSONResponse(
                 status_code=503,
                 content={
-                    "detail": "尚未加载底座模型。请在顶部「🎛️ 模型管理」中选择一个本地模型，"
-                              "或直接填入模型目录的绝对路径后加载。",
+                    "detail": L(
+                        "尚未加载底座模型。请在顶部「🎛️ 模型管理」中选择一个本地模型，"
+                        "或直接填入模型目录的绝对路径后加载。",
+                        "No base model is loaded. Pick a local model in “🎛️ Model manager” at the top, "
+                        "or enter a model directory's absolute path to load it.",
+                    ),
                     "needs_model": True,
                 },
             )
@@ -7459,6 +8685,7 @@ def create_app(
             v9_engine.rebind_brain(
                 new_brain, model_id=reg.model_id, model_name=reg.name
             )
+        _sync_verification_flag()
         try:
             core_router.ensure_router_lobe(v9_engine)
         except Exception:
@@ -7529,7 +8756,7 @@ def create_app(
                 app.state.needs_model = v9_engine is None
                 app.state.model_error = f"{target_model.name}: {exc}"
                 print(f"⚠️ 加载模型失败：{exc}（当前未加载任何模型，请在界面中另选一个）", flush=True)
-                raise RuntimeError(f"模型加载失败：{exc}") from exc
+                raise RuntimeError(L(f"模型加载失败：{exc}", f"Model load failed: {exc}")) from exc
             print(
                 f"⚠️ 加载新模型失败 ({exc})，正在自动回退恢复至默认模型 {DEFAULT_QWEN9B_ID}...",
                 flush=True,
@@ -7545,7 +8772,12 @@ def create_app(
                 model_id=fb.model_id if fb else DEFAULT_QWEN9B_ID,
                 model_name=fb.name if fb else DEFAULT_QWEN9B_ID,
             )
-            raise RuntimeError(f"模型加载失败：{exc}（系统已安全回退恢复原模型）") from exc
+            raise RuntimeError(
+                L(
+                    f"模型加载失败：{exc}（系统已安全回退恢复原模型）",
+                    f"Model load failed: {exc} (safely rolled back to the previous model)",
+                )
+            ) from exc
 
         _attach_loaded_brain(new_brain, target_model)
         act_gb = round(active_memory_bytes() / (1024**3), 3)
@@ -7566,7 +8798,7 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
-        return STUDIO_HTML
+        return render_studio_html(mcp_scheduler.ui_language)
 
     @app.get("/favicon.ico")
     async def favicon() -> Response:
@@ -7614,6 +8846,12 @@ def create_app(
     @app.post("/api/lobes/{lobe_id}/settings")
     async def api_update_lobe_settings(lobe_id: str, req: LobeSettingsRequest) -> Dict[str, Any]:
         async with gpu_lock:
+            cur = v9_engine.lobes.get(lobe_id)
+            _guard_experimental_index_mode(
+                req.index_mode,
+                mcp_scheduler,
+                current_mode=cur.index_mode if cur is not None else None,
+            )
             try:
                 res = v9_engine.update_lobe_settings(
                     lobe_id,
@@ -7625,7 +8863,13 @@ def create_app(
                     lobe_type=req.lobe_type,
                     description=req.description,
                 )
-                if res.get("lobe", {}).get("lobe_type") == "global" or req.lobe_type is not None:
+                if req.project_name is not None:
+                    res = v9_engine.set_lobe_project_name(lobe_id, req.project_name)
+                if (
+                    res.get("lobe", {}).get("lobe_type") == "global"
+                    or req.lobe_type is not None
+                    or req.project_name is not None
+                ):
                     try:
                         core_router.sync_router_catalog(v9_engine)
                     except Exception:
@@ -7739,10 +8983,14 @@ def create_app(
         async with gpu_lock:
             reg = model_registry.find_by_path_or_id(req.model_id)
             if reg is None:
-                raise HTTPException(404, f"未找到模型：{req.model_id}")
+                raise HTTPException(404, L(f"未找到模型：{req.model_id}", f"Model not found: {req.model_id}"))
             if brain is not None and os.path.abspath(brain.model_path) == reg.path:
                 raise HTTPException(
-                    400, "该模型正在运行中，请先切换到其它模型后再从列表移除。"
+                    400,
+                    L(
+                        "该模型正在运行中，请先切换到其它模型后再从列表移除。",
+                        "This model is running; switch to another model before removing it from the list.",
+                    ),
                 )
             model_registry.remove_model(reg.model_id)
             return {"ok": True, "removed": reg.model_id, "name": reg.name}
@@ -7752,7 +9000,7 @@ def create_app(
         async with gpu_lock:
             reg = model_registry.find_by_path_or_id(req.model_id)
             if reg is None:
-                raise HTTPException(404, f"未找到模型：{req.model_id}")
+                raise HTTPException(404, L(f"未找到模型：{req.model_id}", f"Model not found: {req.model_id}"))
             try:
                 return _hot_switch_to_model_sync(reg)
             except RuntimeError as exc:
@@ -7825,11 +9073,11 @@ def create_app(
         if req.catalog_id:
             entry = catalog_by_id(req.catalog_id)
             if entry is None:
-                raise HTTPException(404, f"未知的内置模型条目：{req.catalog_id}")
+                raise HTTPException(404, L(f"未知的内置模型条目：{req.catalog_id}", f"Unknown catalog entry: {req.catalog_id}"))
             repo = entry.repo_id
             name = name or entry.local_dir_name()
         if not repo:
-            raise HTTPException(400, "请提供 catalog_id 或 repo_id 之一。")
+            raise HTTPException(400, L("请提供 catalog_id 或 repo_id 之一。", "Provide either catalog_id or repo_id."))
         try:
             channel = resolve_channel(req.channel, req.endpoint)
             job = downloads.start(
@@ -7858,7 +9106,9 @@ def create_app(
     async def api_cancel_model_download(req: DownloadJobRequest) -> Dict[str, Any]:
         stopped = downloads.cancel(req.job_id)
         if not stopped:
-            raise HTTPException(404, f"该下载任务不存在或已结束：{req.job_id}")
+            raise HTTPException(
+                404, L(f"该下载任务不存在或已结束：{req.job_id}", f"Download job not found or already finished: {req.job_id}")
+            )
         return {"ok": True, "job_id": req.job_id}
 
     @app.post("/api/models/download/clear")
@@ -8052,12 +9302,18 @@ def create_app(
                 "active_query_lobes": [],
                 "models_known": len(model_registry.list_models()),
                 "runtime": runtime_paths.describe(),
+                "index_modes_stable": list(INDEX_MODES_STABLE),
+                "index_modes_experimental": list(INDEX_MODES_EXPERIMENTAL),
+                "experimental_index_modes": bool(mcp_scheduler.experimental_index_modes),
+                "memory_verification_enabled": bool(mcp_scheduler.memory_verification_enabled),
                 **memory_stats_gb(),
             }
         async with gpu_lock:
             status = v9_engine.get_status(view_lobe=view_lobe)
         status.update(memory_stats_gb())
         status["runtime"] = runtime_paths.describe()
+        status["experimental_index_modes"] = bool(mcp_scheduler.experimental_index_modes)
+        status["memory_verification_enabled"] = bool(mcp_scheduler.memory_verification_enabled)
         status["needs_model"] = False
         status["model_error"] = app.state.model_error
         return status
@@ -8131,11 +9387,23 @@ def create_app(
     @app.post("/api/lobes")
     async def api_create_lobe(req: CreateLobeRequest) -> Dict[str, Any]:
         async with gpu_lock:
+            _guard_experimental_index_mode(req.index_mode, mcp_scheduler)
             try:
                 chosen_key = req.model_path or req.model_id or v9_engine.current_model_id
                 reg = model_registry.find_by_path_or_id(chosen_key)
                 if reg is None:
-                    raise HTTPException(400, f"无效或不支持的模型：{chosen_key}")
+                    raise HTTPException(400, L(f"无效或不支持的模型：{chosen_key}", f"Invalid or unsupported model: {chosen_key}"))
+                proj = normalize_project_name(req.project_name or "")
+                if proj:
+                    for o_lid, o_info in v9_engine.lobes.items():
+                        if project_key(getattr(o_info, "project_name", "")) == project_key(proj):
+                            raise HTTPException(
+                                400,
+                                L(
+                                    f"项目名称「{proj}」已被记忆分类「{o_info.name}」（{o_lid}）占用，项目名称不可重复",
+                                    f"Project name “{proj}” is already used by memory category “{o_info.name}” ({o_lid}); project names must be unique",
+                                ),
+                            )
                 sw_info = None
                 if req.activate_query and reg.path != v9_engine.current_model_path:
                     sw_info = _hot_switch_to_model_sync(reg)
@@ -8153,6 +9421,8 @@ def create_app(
                     lobe_type=req.lobe_type,
                     description=req.description,
                 )
+                if proj:
+                    res["lobe"] = v9_engine.set_lobe_project_name(res["lobe"]["lobe_id"], proj)["lobe"]
                 if res.get("lobe", {}).get("lobe_type") == "global":
                     try:
                         core_router.sync_router_catalog(v9_engine)
@@ -8184,7 +9454,11 @@ def create_app(
                         reg = model_registry.find_by_path_or_id(req_info.model_path)
                         if reg is None:
                             raise HTTPException(
-                                400, f"未找到该区块绑定的本地模型：{req_info.model_path}"
+                                400,
+                                L(
+                                    f"未找到该区块绑定的本地模型：{req_info.model_path}",
+                                    f"The local model bound to this lobe was not found: {req_info.model_path}",
+                                ),
                             )
                         sw_info = _hot_switch_to_model_sync(reg)
                 res = v9_engine.select_lobes(
@@ -8453,12 +9727,18 @@ def create_app(
             out = core_router.get_router_status(None, mcp_scheduler.idle_unload_seconds)
             out["default_router_model_id"] = mcp_scheduler.default_router_model_id
             out["default_router_model_name"] = def_reg.name if def_reg else mcp_scheduler.default_router_model_id
+            out["router_mode"] = mcp_scheduler.router_mode
+            out["router_scan_thinking_level"] = mcp_scheduler.router_scan_thinking_level
+            out["router_scan_batch_size"] = int(mcp_scheduler.router_scan_batch_size)
             return out
         async with gpu_lock:
             core_router.ensure_router_lobe(v9_engine)
             out = core_router.get_router_status(v9_engine, mcp_scheduler.idle_unload_seconds)
             out["default_router_model_id"] = mcp_scheduler.default_router_model_id
             out["default_router_model_name"] = def_reg.name if def_reg else mcp_scheduler.default_router_model_id
+            out["router_mode"] = mcp_scheduler.router_mode
+            out["router_scan_thinking_level"] = mcp_scheduler.router_scan_thinking_level
+            out["router_scan_batch_size"] = int(mcp_scheduler.router_scan_batch_size)
             return out
 
     @app.post("/api/router/sync")
@@ -8486,11 +9766,21 @@ def create_app(
                 if sw and sw.get("switched"):
                     sw_evt = {
                         "router_stage": "switching_model",
-                        "message": f"🔄 已自动切换至全局记忆路由默认模型：{sw.get('model_name', '')}",
+                        "message": L(
+                            f"🔄 已自动切换至全局记忆路由默认模型：{sw.get('model_name', '')}",
+                            f"🔄 Switched to the default router model automatically: {sw.get('model_name', '')}",
+                        ),
                     }
                     yield f"data: {json.dumps(sw_evt, ensure_ascii=False)}\n\n"
                     await asyncio.sleep(0)
                 hist = [{"role": m.role, "content": m.content} for m in req.history]
+                eff_routing_mode = req.routing_mode or mcp_scheduler.router_mode
+                eff_scan_thinking = req.scan_thinking_level or mcp_scheduler.router_scan_thinking_level
+                eff_scan_batch = (
+                    req.scan_batch_size
+                    if req.scan_batch_size is not None
+                    else mcp_scheduler.router_scan_batch_size
+                )
                 with closing(
                     core_router.stream_routed_request(
                         v9_engine,
@@ -8499,6 +9789,9 @@ def create_app(
                         thinking_level=req.thinking_level,
                         thinking_budget=req.thinking_budget,
                         max_tokens=req.max_tokens,
+                        routing_mode=eff_routing_mode,
+                        scan_thinking_level=eff_scan_thinking,
+                        scan_batch_size=eff_scan_batch,
                     )
                 ) as stream:
                     for evt in stream:
@@ -8518,7 +9811,7 @@ def create_app(
                 active_name = v9_engine.current_model_name
         else:
             storage = get_storage_stats(v9_root, engine=None)
-            active_name = "未加载"
+            active_name = L("未加载", "Not loaded")
         return {
             "ok": True,
             "settings": settings,
@@ -8538,6 +9831,16 @@ def create_app(
                 eff_path = reg.path
         elif eff_id == "":
             eff_path = ""
+        # A default storage format is a new-category choice, so it obeys the same
+        # experimental-architecture gate as the create/edit forms. Re-saving the
+        # format already stored stays allowed, as does picking one in the same
+        # request that turns the experimental switch on.
+        _guard_experimental_index_mode(
+            req.router_default_index_mode,
+            mcp_scheduler,
+            current_mode=mcp_scheduler.router_default_index_mode,
+            enabled=req.experimental_index_modes,
+        )
         res = mcp_scheduler.update_settings(
             max_concurrency=req.max_concurrency,
             idle_unload_seconds=req.idle_unload_seconds,
@@ -8545,20 +9848,33 @@ def create_app(
             default_router_model_path=eff_path,
             auto_switch_router_model=req.auto_switch_router_model,
             router_storage_note=req.router_storage_note,
+            experimental_index_modes=req.experimental_index_modes,
+            memory_verification_enabled=req.memory_verification_enabled,
+            ui_language=req.ui_language,
+            router_mode=req.router_mode,
+            router_scan_thinking_level=req.router_scan_thinking_level,
+            router_scan_batch_size=req.router_scan_batch_size,
+            router_default_index_mode=req.router_default_index_mode,
+            router_default_slot_budget=req.router_default_slot_budget,
+            router_default_compile_policy=req.router_default_compile_policy,
+            router_default_kv_bits=req.router_default_kv_bits,
         )
+        set_ui_language(mcp_scheduler.ui_language)
+        _sync_verification_flag()
+        _sync_router_new_lobe_defaults()
         return res
 
     @app.post("/api/settings/apply_router_model")
     async def api_apply_router_model() -> Dict[str, Any]:
         key = mcp_scheduler.default_router_model_path or mcp_scheduler.default_router_model_id
         if not key:
-            return {"ok": True, "switched": False, "message": "尚未指定默认路由模型（当前跟随活动模型）"}
+            return {"ok": True, "switched": False, "message": L("尚未指定默认路由模型（当前跟随活动模型）", "No default router model set (following the active model)")}
         reg = model_registry.find_by_path_or_id(key)
         if reg is None:
-            raise HTTPException(400, f"未找到已配置的默认路由模型：{key}")
+            raise HTTPException(400, L(f"未找到已配置的默认路由模型：{key}", f"Configured default router model not found: {key}"))
         async with gpu_lock:
             if v9_engine is not None and v9_engine._norm_model_path(reg.path) == v9_engine.current_model_path:
-                return {"ok": True, "switched": False, "model_name": reg.name, "message": f"当前已在运行 {reg.name}"}
+                return {"ok": True, "switched": False, "model_name": reg.name, "message": L(f"当前已在运行 {reg.name}", f"Already running {reg.name}")}
             sw = _hot_switch_to_model_sync(reg)
             return {"ok": True, **sw}
 
@@ -8597,7 +9913,7 @@ def create_app(
     async def api_import_memory_bundle(req: ImportMemoryBundleRequest) -> Dict[str, Any]:
         async with gpu_lock:
             try:
-                return import_memory_bundle(
+                res = import_memory_bundle(
                     v9_engine,
                     req.bundle,
                     router=core_router,
@@ -8605,6 +9921,9 @@ def create_app(
                     mode=req.mode,
                     import_settings=req.import_settings,
                 )
+                _sync_verification_flag()
+                _sync_router_new_lobe_defaults()
+                return res
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
 
@@ -8636,7 +9955,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(500, f"注入失败：{exc}") from exc
+            raise HTTPException(500, L(f"注入失败：{exc}", f"Install failed: {exc}")) from exc
 
     @app.delete("/api/mcp/clients/{client_id}")
     async def api_mcp_remove_client(client_id: str, request: Request) -> Dict[str, Any]:
@@ -8648,12 +9967,224 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(500, f"移除失败：{exc}") from exc
+            raise HTTPException(500, L(f"移除失败：{exc}", f"Remove failed: {exc}")) from exc
 
     @app.delete("/api/mcp/logs")
     async def api_mcp_clear_logs() -> Dict[str, Any]:
         removed = mcp_scheduler.clear_logs()
         return {"ok": True, "removed": removed}
+
+    @app.get("/api/mcp/tasks")
+    async def api_mcp_tasks() -> Dict[str, Any]:
+        """Accepted async memory tasks: what is queued, running, and waiting to be claimed."""
+        snap = mcp_scheduler.async_tasks_snapshot()
+        snap["ok"] = True
+        snap["poll_tool"] = ASYNC_POLL_TOOL
+        return snap
+
+    @app.delete("/api/mcp/tasks")
+    async def api_mcp_clear_tasks() -> Dict[str, Any]:
+        """Drop finished task results early; running tasks are left alone."""
+        removed = mcp_scheduler.clear_finished_async_tasks()
+        return {"ok": True, "removed": removed}
+
+    # ------------------------------------------------------------------
+    # Memory verification (记忆校验): AI Agent pass via MCP, manual pass via the studio
+    # ------------------------------------------------------------------
+    VERIFY_DISABLED_MSG = (
+        "记忆校验未开启：请先在 NeuroQwen 工作台「⚙️ 系统设置 → 🛡️ 记忆校验」中开启后再进行 AI Agent 校验。"
+    )
+
+    def _verify_list_text(res: Dict[str, Any]) -> str:
+        if not res.get("ok"):
+            return str(res.get("error") or "获取未确认记忆失败")
+        head = (
+            f"未确认记忆共 {res['total_pending']} 条"
+            + (f"（分类：{res['category_name']} · {res['category_id']}）" if res.get("category_id") else "（全部分类）")
+            + f"，本页返回 {res['returned']} 条；"
+            + (f"还有下一页，请处理完本页后以 cursor=\"{res['next_cursor']}\" 继续获取。" if res["has_more"] else "已是最后一页。")
+        )
+        if res.get("cursor_reset"):
+            head += "（传入的 cursor 所在分类已不存在，已从头开始。）"
+        body = json.dumps(
+            {k: res[k] for k in ("items", "has_more", "next_cursor", "total_pending", "page_size")},
+            ensure_ascii=False,
+            indent=2,
+        )
+        return f"{head}\n{body}"
+
+    def _verify_update_text(res: Dict[str, Any]) -> str:
+        if not res.get("ok"):
+            return str(res.get("error") or "提交校验结果失败")
+        tgt = f"「{res['category_name']}」（{res['category_id']}）#{res['memory_id']}"
+        if res.get("already_confirmed"):
+            return f"记忆 {tgt} 已是已确认状态，无需重复处理。"
+        if res["decision"] == "skip":
+            return f"已跳过记忆 {tgt}：缺少确认依据，已转入人工校验列表。"
+        changed = "（已按依据修正正文）" if res.get("content_changed") else ""
+        return f"已确认记忆 {tgt}{changed}，未确认标识已移除。"
+
+    async def _dispatch_verify(tool_name: str, args: Dict[str, Any], c_name: str) -> Dict[str, Any]:
+        if not mcp_scheduler.memory_verification_enabled:
+            return {"ok": False, "error": "verification_disabled", "text": VERIFY_DISABLED_MSG}
+        if v9_engine is None:
+            return {
+                "ok": False,
+                "error": "no_model",
+                "text": "NeuroQwen 尚未加载本地底座模型，请先在工作台模型管理中选择并加载模型。",
+            }
+        category = str(args.get("category_id") or args.get("category") or args.get("project") or "").strip()
+        if tool_name == "memory_verify_list":
+            req_desc = f"[记忆校验·获取] category={category or '全部'} cursor={args.get('cursor') or '-'}"
+        else:
+            req_desc = (
+                f"[记忆校验·提交] category={category} memory_id={args.get('memory_id')} "
+                f"decision={args.get('decision')} evidence={str(args.get('evidence') or '')[:160]}"
+            )
+
+        async def _locks(rec) -> List[str]:
+            rec.action = tool_name
+            if tool_name == "memory_verify_update" and category:
+                lid, _ = resolve_category(v9_engine, category)
+                if lid:
+                    rec.target_lobe_ids = [lid]
+                    rec.target_lobe_names = [v9_engine.lobes[lid].name]
+                    return [lid]
+            return []
+
+        async def _exec(rec) -> Dict[str, Any]:
+            async with gpu_lock:
+                if tool_name == "memory_verify_list":
+                    try:
+                        size = int(args.get("page_size") or DEFAULT_VERIFY_PAGE_SIZE)
+                    except (TypeError, ValueError):
+                        size = DEFAULT_VERIFY_PAGE_SIZE
+                    res = list_pending_memories(
+                        v9_engine,
+                        category=category or None,
+                        statuses=(VERIFY_UNCONFIRMED,),
+                        cursor=str(args.get("cursor") or ""),
+                        page_size=size,
+                    )
+                    res["text"] = _verify_list_text(res)
+                else:
+                    res = apply_verification_decision(
+                        v9_engine,
+                        category=category,
+                        memory_id=args.get("memory_id"),
+                        decision=str(args.get("decision") or ""),
+                        content=args.get("content"),
+                        allow_delete=False,
+                    )
+                    res["evidence"] = str(args.get("evidence") or "")
+                    res["text"] = _verify_update_text(res)
+            rec.result = res["text"]
+            return res
+
+        _rec, payload = await mcp_scheduler.submit(
+            client_name=c_name,
+            tool_name=tool_name,
+            request_text=req_desc,
+            resolve_lock_keys=_locks,
+            execute_fn=_exec,
+        )
+        return payload
+
+    def _verify_categories() -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for lid, info in v9_engine.lobes.items():
+            if getattr(info, "lobe_type", "normal") == "router":
+                continue
+            if not v9_engine._is_lobe_compatible_with_path(info, v9_engine.current_model_path):
+                continue
+            out.append(
+                {
+                    "category_id": lid,
+                    "category_name": info.name,
+                    "project_name": lobe_project_name(info),
+                    "lobe_type": info.lobe_type,
+                    "created_at": float(info.created_at),
+                }
+            )
+        out.sort(key=lambda x: (x["created_at"], x["category_id"]))
+        return out
+
+    @app.get("/api/verify/summary")
+    async def api_verify_summary() -> Dict[str, Any]:
+        async with gpu_lock:
+            counts = count_pending(v9_engine)
+            cats = _verify_categories()
+        return {
+            "ok": True,
+            "enabled": bool(mcp_scheduler.memory_verification_enabled),
+            "unconfirmed_tag": UNCONFIRMED_TAG,
+            "default_page_size": DEFAULT_VERIFY_PAGE_SIZE,
+            "totals": counts["totals"],
+            "pending_categories": counts["categories"],
+            "categories": cats,
+        }
+
+    @app.get("/api/verify/list")
+    async def api_verify_list(
+        status: str = Query(VERIFY_MANUAL, pattern="^(unconfirmed|manual|all)$"),
+        category_id: str = Query(""),
+        cursor: str = Query(""),
+        page_size: int = Query(DEFAULT_VERIFY_PAGE_SIZE, ge=1, le=MAX_VERIFY_PAGE_SIZE),
+    ) -> Dict[str, Any]:
+        statuses = VERIFY_PENDING_STATUSES if status == "all" else (status,)
+        async with gpu_lock:
+            res = list_pending_memories(
+                v9_engine,
+                category=category_id or None,
+                statuses=statuses,
+                cursor=cursor,
+                page_size=page_size,
+            )
+        if not res.get("ok"):
+            raise HTTPException(404, str(res.get("error")))
+        return res
+
+    @app.post("/api/verify/decision")
+    async def api_verify_decision(req: VerifyDecisionRequest) -> Dict[str, Any]:
+        lock_lid, _ = resolve_category(v9_engine, req.category_id)
+        async with mcp_scheduler.acquire_lobe_locks([lock_lid or req.category_id]):
+            async with gpu_lock:
+                try:
+                    res = apply_verification_decision(
+                        v9_engine,
+                        category=req.category_id,
+                        memory_id=req.memory_id,
+                        decision=req.decision,
+                        content=req.content,
+                        allow_delete=True,
+                    )
+                except CrossModelIncompatibilityError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+        if not res.get("ok"):
+            raise HTTPException(400, str(res.get("error")))
+        return res
+
+    @app.get("/api/verify/agent_prompt")
+    async def api_verify_agent_prompt(
+        category_id: str = Query(""),
+        page_size: int = Query(DEFAULT_VERIFY_PAGE_SIZE, ge=1, le=MAX_VERIFY_PAGE_SIZE),
+    ) -> Dict[str, Any]:
+        cat_name = proj = ""
+        lid = ""
+        if category_id:
+            async with gpu_lock:
+                found, err = resolve_category(v9_engine, category_id)
+                if err or not found:
+                    raise HTTPException(404, err or L("记忆分类不存在", "Memory category not found"))
+                lid = found
+                cat_name = v9_engine.lobes[lid].name
+                proj = lobe_project_name(v9_engine.lobes[lid])
+        prompt = build_agent_verification_prompt(
+            category_id=lid, category_name=cat_name, project_name=proj, page_size=page_size
+        )
+        return {"ok": True, "prompt": prompt, "category_id": lid, "enabled": bool(mcp_scheduler.memory_verification_enabled)}
 
     @app.get("/mcp")
     async def api_mcp_info(request: Request) -> Dict[str, Any]:
@@ -8680,7 +10211,9 @@ def create_app(
             or "mcp"
         )
 
-        async def _dispatch_tool(tool_name: str, req_text: str, c_name: str) -> Dict[str, Any]:
+        async def _dispatch_tool(
+            tool_name: str, req_text: str, c_name: str, project: Optional[str] = None
+        ) -> Dict[str, Any]:
             if v9_engine is None:
                 return {
                     "answer": "NeuroQwen 尚未加载本地底座模型，请先在工作台模型管理中选择并加载模型。",
@@ -8698,6 +10231,7 @@ def create_app(
                         v9_engine,
                         req_text,
                         forced_action=forced_action,
+                        project_name=project,
                     ):
                         if revt.get("thinking_delta"):
                             rec.thinking += str(revt["thinking_delta"])
@@ -8711,9 +10245,20 @@ def create_app(
                 rec.target_lobe_names = [
                     v9_engine.lobes[lid].name for lid in dec.target_lobe_ids if lid in v9_engine.lobes
                 ]
+                lock_keys = list(dec.target_lobe_ids)
+                if dec.action == "move_memory":
+                    if dec.source_lobe_id:
+                        lock_keys.append(dec.source_lobe_id)
+                    if not dec.target_lobe_ids:
+                        lock_keys.append("__router_catalog__")
+                if dec.action == "chat" and dec.store_memory:
+                    if dec.store_lobe_id:
+                        lock_keys.append(dec.store_lobe_id)
+                    else:
+                        lock_keys.append("__router_catalog__")
                 if dec.action in ("create_lobe",) or (dec.action == "add_memory" and not dec.target_lobe_ids):
                     return ["__router_catalog__"]
-                return list(dec.target_lobe_ids) or ["__router_catalog__"]
+                return list(dict.fromkeys(lock_keys)) or (["__router_catalog__"] if dec.action != "chat" else [])
 
             async def _exec(rec) -> Dict[str, Any]:
                 dec = dec_holder["dec"]
@@ -8742,6 +10287,14 @@ def create_app(
                                     rec.target_lobe_ids = [str(final_res["lobe_id"])]
                                 if final_res.get("lobe_name") and not rec.target_lobe_names:
                                     rec.target_lobe_names = [str(final_res["lobe_name"])]
+                                stored_m = final_res.get("stored_memory")
+                                if isinstance(stored_m, dict) and stored_m.get("lobe_id"):
+                                    slid = str(stored_m["lobe_id"])
+                                    if slid not in rec.target_lobe_ids:
+                                        rec.target_lobe_ids.append(slid)
+                                    sname = str(stored_m.get("lobe_name") or "")
+                                    if sname and sname not in rec.target_lobe_names:
+                                        rec.target_lobe_names.append(sname)
                             await asyncio.sleep(0)
                 return {
                     "call_id": rec.call_id,
@@ -8751,18 +10304,39 @@ def create_app(
                     "answer": final_answer,
                     "is_error": not bool(final_res.get("ok", True)) and final_res.get("reason") not in ("category_not_found",),
                     "router_result": final_res,
+                    "unconfirmed_memories": final_res.get("unconfirmed_memories") or [],
+                    "verify_status": final_res.get("verify_status") or "",
                 }
 
-            rec, payload = await mcp_scheduler.submit(
+            # Accept into the FIFO queue and answer at once with a task id: the
+            # routed call runs a local model and may queue behind other clients,
+            # which outlives a typical MCP tool-call timeout. The work itself runs
+            # as a task on this same event loop, so it still goes through
+            # `gpu_lock` exactly as the old blocking call did. The client reads the
+            # outcome back via `memory_result` (`_dispatch_task` below).
+            task = mcp_scheduler.submit_async(
                 client_name=c_name,
                 tool_name=tool_name,
-                request_text=req_text,
+                request_text=(f"[项目: {project}] {req_text}" if project else req_text),
                 resolve_lock_keys=_resolve_locks,
                 execute_fn=_exec,
+                project=project or "",
             )
-            return payload
+            state = mcp_scheduler.async_task_state(task)
+            state["accepted"] = True
+            return state
 
-        resp = await handle_mcp_jsonrpc(body, dispatch_tool=_dispatch_tool, client_name=client_name)
+        async def _dispatch_task(task_id: str, wait_seconds: Any, c_name: str) -> Dict[str, Any]:
+            """`memory_result`: wait for one accepted task, however many polls it takes."""
+            return await mcp_scheduler.await_async_task(task_id, wait_seconds)
+
+        resp = await handle_mcp_jsonrpc(
+            body,
+            dispatch_tool=_dispatch_tool,
+            client_name=client_name,
+            dispatch_verify=_dispatch_verify,
+            dispatch_task=_dispatch_task,
+        )
         if resp is None:
             return Response(status_code=202)
         return JSONResponse(resp)

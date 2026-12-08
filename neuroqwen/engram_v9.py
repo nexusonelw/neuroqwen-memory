@@ -92,6 +92,16 @@ from .project_fs import (
     normalize_fs_path,
     read_and_hash_text_file,
 )
+from .verification import (
+    UNCONFIRMED_SYSTEM_NOTE,
+    VERIFY_PENDING_STATUSES,
+    apply_verify_status_to_text,
+    has_unconfirmed_tag,
+    normalize_project_name,
+    normalize_verify_status,
+    project_key,
+    write_verify_status,
+)
 from .salience import (
     AutonomousPlasticityMonitor,
     ForgetDecision,
@@ -112,6 +122,14 @@ class CrossModelIncompatibilityError(ValueError):
         self.conflict_models = conflict_models or []
 
 
+# Peripheral K/V slot budget bounds (used when `index_mode == "kv_budget"`).
+# One definition for the dataclass default, the engine class attributes, the
+# clamp below, and the hub settings that preset newly created categories.
+SLOT_BUDGET_DEFAULT = 57344
+SLOT_BUDGET_MIN = 2048
+SLOT_BUDGET_MAX = 4_194_304
+
+
 @dataclass
 class V9LobeInfo:
     lobe_id: str
@@ -126,7 +144,7 @@ class V9LobeInfo:
     #   "uncapped"     -> 100% zero-drop full-token compile, no funnel skip, no prune, no mount ceiling
     #   "auto_prune"   -> incremental compile, then prune back to `slot_budget` when over
     #   "full_rebuild" -> every import recompiles ALL raw records against `slot_budget`
-    slot_budget: int = 57344
+    slot_budget: int = SLOT_BUDGET_DEFAULT
     compile_policy: str = "uncapped"
     # Per-lobe KV quantization bit-width (active when `index_mode == "kv_budget"`):
     #   1 -> Extreme 1-bit (gs=32, ~-63% disk / -56% RAM; global 1-bit KV index + lossless BF16 recall)
@@ -147,6 +165,9 @@ class V9LobeInfo:
     lobe_type: str = "global"
     description: str = ""
     updated_at: float = 0.0
+    # Project memory (项目记忆): unique, case-insensitive project name owning this category.
+    # Empty for ordinary categories. External agents address it via the MCP `project` argument.
+    project_name: str = ""
 
 
 COMPILE_POLICIES = ("uncapped", "auto_prune", "full_rebuild")
@@ -155,6 +176,13 @@ KV_BITS_DEFAULT = 3
 LOBE_TYPES = ("global", "normal", "router")
 LOBE_TYPE_DEFAULT_NEW = "global"
 INDEX_MODES = ("kv_budget", "hidden_ms", "key_2bit", "hybrid_h_k2")
+# Only these two index architectures are offered when creating / editing a memory
+# category. `INDEX_MODES_EXPERIMENTAL` stays hidden behind the "experimental index
+# architectures" switch in Settings (off until the user turns it on), while
+# `INDEX_MODES` keeps every mode so categories compiled earlier still load, and
+# so the engine API itself stays usable for all of them.
+INDEX_MODES_STABLE = ("kv_budget", "hidden_ms")
+INDEX_MODES_EXPERIMENTAL = ("key_2bit", "hybrid_h_k2")
 INDEX_MODE_DEFAULT_NEW = "hidden_ms"
 INDEX_MODE_LABELS: Dict[str, str] = {
     "hybrid_h_k2": "融合精排：L24/L28白化粗筛 → 2-bit Key精排 + 窗口注入（推荐 · 0裁剪）",
@@ -168,6 +196,53 @@ INDEX_MODE_SHORT_LABELS: Dict[str, str] = {
     "key_2bit": "2-bit Key精排",
     "kv_budget": "K/V 突触场",
 }
+COMPILE_POLICY_DEFAULT = "uncapped"
+
+
+def clamp_slot_budget(value: Any) -> int:
+    """Clamp a requested peripheral slot budget into the supported range."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = SLOT_BUDGET_DEFAULT
+    return max(SLOT_BUDGET_MIN, min(SLOT_BUDGET_MAX, n))
+
+
+def normalize_index_mode(value: Any, default: str = INDEX_MODE_DEFAULT_NEW) -> str:
+    """Coerce any stored/posted index architecture to a known mode (never raises)."""
+    mode = str(value or "").strip()
+    return mode if mode in INDEX_MODES else default
+
+
+def normalize_compile_policy(value: Any) -> str:
+    """Coerce any stored/posted slot retention policy to a known one (never raises)."""
+    pol = str(value or "").strip()
+    return pol if pol in COMPILE_POLICIES else COMPILE_POLICY_DEFAULT
+
+
+def normalize_kv_bits(value: Any) -> int:
+    """Coerce any stored/posted K/V quantization bit-width to 1 / 2 / 3 / 4 (never raises)."""
+    try:
+        bits = int(value)
+    except (TypeError, ValueError):
+        return KV_BITS_DEFAULT
+    return bits if bits in KV_BITS_OPTIONS else KV_BITS_DEFAULT
+
+# Several memory categories can be mounted at once (the global router loads every category it
+# finds relevant), and the forward probe wakes blocks by overall activation. So the context can
+# legitimately carry blocks that have nothing to do with this question: the model is told to
+# screen each block for relevance instead of forcing them all into the answer.
+MULTI_LOBE_SCREENING_NOTE = (
+    "\n【多分类记忆甄别】本轮同时挂载了 {count} 个记忆分类（{names}），"
+    "系统会把高相关记忆块实时注入上下文。这些记忆块是按整体相关度召回的，"
+    "其中可能混有与当前问题无关的内容（属于别的分类、别的人物/项目/时间）。"
+    "作答前请逐块判断它与当前问题是否真正相关：相关的才作为依据，并说明该结论来自哪一类记忆；"
+    "不相关的直接忽略，严禁把不同分类或不同对象的记忆混为一谈、互相套用或据此编造关联。"
+)
+RECALL_RELEVANCE_SCREEN_CUE = (
+    "上述片段是按整体相关度自动唤醒的，其中可能混有与当前问题无关的记忆块（属于别的分类、别的人物/项目/时间）；"
+    "请逐块判断相关性，只采用真正相关的，忽略无关的，严禁为了用上它们而编造关联。"
+)
 
 
 class CorticalSynapticField:
@@ -823,10 +898,10 @@ class SubconsciousEngramEngine:
     over continuous 4-bit Cortical Synaptic Fields + Full-Precision Foveation!
     """
 
-    MAX_PERIPHERAL_SLOTS: int = 57344  # Default budget; each lobe carries its own `slot_budget`.
-    DEFAULT_SLOT_BUDGET: int = 57344
-    MIN_SLOT_BUDGET: int = 2048
-    MAX_SLOT_BUDGET: int = 4_194_304
+    MAX_PERIPHERAL_SLOTS: int = SLOT_BUDGET_DEFAULT  # Default budget; each lobe carries its own `slot_budget`.
+    DEFAULT_SLOT_BUDGET: int = SLOT_BUDGET_DEFAULT
+    MIN_SLOT_BUDGET: int = SLOT_BUDGET_MIN
+    MAX_SLOT_BUDGET: int = SLOT_BUDGET_MAX
     AUTO_COMPILE_MAX_CHUNKS: int = 260
     GAZE_FIRE_THRESHOLD: float = 0.22
     MIDTHOUGHT_FIRE_THRESHOLD: float = 0.185
@@ -887,6 +962,9 @@ class SubconsciousEngramEngine:
         self.thinking_budget_override: Optional[int] = None  # None = follow level default; or 256..32768
         self.default_max_tokens: int = 4096  # User-adjustable answer output token cap (256..32768)
         self.short_term_residency: bool = False  # User-selectable priority residency for recent writes
+        # Memory verification (记忆校验), mirrored from Settings by the server; off by default.
+        # When on, memories the small model writes on its own are stored as 'unconfirmed'.
+        self.memory_verification_enabled: bool = False
         self.session_kv_quant_bits: int = 8  # Live chat/think KVCache quant bits (8 | 4 | 0=bf16)
         self.mflash_offload_min_slots: int = self.MFLASH_OFFLOAD_MIN_SLOTS
         self.last_live_mount: Dict[str, Any] = {}
@@ -1195,6 +1273,10 @@ class SubconsciousEngramEngine:
             conn.execute("ALTER TABLE engrams ADD COLUMN updated_at REAL;")
             conn.execute("UPDATE engrams SET updated_at = created_at WHERE updated_at IS NULL;")
             conn.commit()
+        if "verify_status" not in cols:
+            # Memory verification (记忆校验): NULL = confirmed, 'unconfirmed' / 'manual' = pending.
+            conn.execute("ALTER TABLE engrams ADD COLUMN verify_status TEXT;")
+            conn.commit()
         return conn
 
     def _refresh_lobe_timestamps(self, lobe_id: str) -> None:
@@ -1258,6 +1340,7 @@ class SubconsciousEngramEngine:
                         lobe_type=ltype,
                         description=str(item.get("description") or "").strip(),
                         updated_at=u_ts,
+                        project_name=normalize_project_name(item.get("project_name") or ""),
                     )
                 self.active_query_lobes = [
                     lid
@@ -2047,6 +2130,28 @@ class SubconsciousEngramEngine:
             gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "请问今天星期几？随便问一下"
         )
         return np.maximum(np.maximum(m1, m2 * 0.92), m3 * 0.88).astype(np.float32)
+
+    def release_inactive_lobe_kv(self, keep_lobe_ids: Optional[List[str]] = None) -> int:
+        """
+        Splash 1.6.0/1.7.7 (#644) selective KV residency:
+        Evict heavy per-token `fa_qk / fa_qv` Metal buffers from RAM for lobes not in
+        `keep_lobe_ids` so idle cached lobes never slow down active Metal command buffers.
+        """
+        keep_set = set(keep_lobe_ids if keep_lobe_ids is not None else self.active_query_lobes)
+        for lid, info in self.lobes.items():
+            if getattr(info, "lobe_type", "") == "router":
+                keep_set.add(lid)
+        freed_lobes = 0
+        for lid, fld in list(self.fields.items()):
+            if lid in keep_set or not fld.ready:
+                continue
+            if fld.fa_qk or fld.fa_qv:
+                fld.fa_qk.clear()
+                fld.fa_qv.clear()
+                freed_lobes += 1
+        if freed_lobes > 0:
+            clear_cache()
+        return freed_lobes
 
     def _save_lobe_field(self, lobe_id: str, fld: CorticalSynapticField) -> None:
         ldir = self._lobe_dir(lobe_id)
@@ -7580,11 +7685,7 @@ class SubconsciousEngramEngine:
     PRUNE_UNIT_SLOTS: int = 8
 
     def _clamp_slot_budget(self, value: Any) -> int:
-        try:
-            n = int(value)
-        except (TypeError, ValueError):
-            n = self.DEFAULT_SLOT_BUDGET
-        return max(self.MIN_SLOT_BUDGET, min(self.MAX_SLOT_BUDGET, n))
+        return clamp_slot_budget(value)
 
     @staticmethod
     def _field_is_compressed(fld: CorticalSynapticField) -> bool:
@@ -10099,7 +10200,10 @@ class SubconsciousEngramEngine:
                             "若确有重要补充，请紧接着末尾自然融入并展开说明新增细节，严禁重复或重新开头复述已写过的内容，也不要提及本次检索。"
                         )
                 else:
-                    follow = "请依据上述记忆给出全面、深入、结构化的详细正式回答，不要提及本次检索。"
+                    follow = (
+                        "请依据上述记忆给出全面、深入、结构化的详细正式回答，不要提及本次检索。"
+                        f"{RECALL_RELEVANCE_SCREEN_CUE}"
+                    )
                 resp_text = (
                     f"已从长期记忆库被动唤醒 {n_blk} 块高相关全精度片段 ({id_str})：\n\n"
                     f"{live_body}\n\n{follow}"
@@ -11416,10 +11520,12 @@ class SubconsciousEngramEngine:
             if enable_prompt_injection:
                 follow_cue = (
                     "请紧接当前推演思路结合上述记忆继续分析，勿从头复述用户问题或重复前文已列举的条目；"
+                    f"{RECALL_RELEVANCE_SCREEN_CUE}"
                     "若信息已充足，请结束思考并给出全面、详尽、结构化的正式回答。"
                     if is_mid_thought
                     else (
-                        "请先在思考中逐一核对上述刚唤醒片段与用户问题的精确对应关系（辨明实体、模块、人物、时间与原文依据，切勿将不同对象或片段张冠李戴），"
+                        "请先在思考中逐一核对上述刚唤醒片段与用户问题的精确对应关系（辨明实体、模块、人物、时间与原文依据，切勿将不同对象或片段张冠李戴）；"
+                        f"{RECALL_RELEVANCE_SCREEN_CUE}"
                         "核对确认后再结束思考并给出全面、详尽、结构化的正式回答。"
                     )
                 )
@@ -11443,9 +11549,9 @@ class SubconsciousEngramEngine:
                 if enable_prompt_injection:
                     has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in user_message)
                     resume_lead = (
-                        "已收到上述记忆片段，现在结合用户问题逐一核对事实与细节：\n"
+                        "已收到上述记忆片段，现在逐块甄别它们与用户问题是否真正相关，并核对事实与细节：\n"
                         if has_cjk_q
-                        else "Reviewing the recalled memory excerpts against the user's question:\n"
+                        else "Screening each recalled memory excerpt for relevance to the user's question, then checking the facts:\n"
                     )
                 else:
                     resume_lead = "1. "
@@ -11515,6 +11621,7 @@ class SubconsciousEngramEngine:
                     is_core_rule=is_rule,
                     inject_into_working_pool=True,
                     record_as_recent=True,
+                    verify_status=write_verify_status(self),
                 )
                 synapse_epoch += 1
                 engraved_event["consciousness_intent"] = detected_intent
@@ -12804,7 +12911,13 @@ class SubconsciousEngramEngine:
         is_core_rule: bool = False,
         inject_into_working_pool: bool = True,
         record_as_recent: bool = True,
+        verify_status: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """
+        `verify_status`: None/'' stores a normal (confirmed) memory. 'unconfirmed' / 'manual'
+        (memory verification on, written by the small model) appends `UNCONFIRMED_TAG` to the
+        text, so the tag is part of the indexed tokens and every recall path shows it.
+        """
         from .surgery import format_episodic_timestamp
 
         t0 = time.perf_counter()
@@ -12817,7 +12930,10 @@ class SubconsciousEngramEngine:
                 f"{self.lobes[target_lid].model_name}，与当前运行模型 {self.current_model_name} 不兼容！"
             )
 
+        v_status = normalize_verify_status(verify_status)
         raw_clean = experience_text.strip()
+        if v_status:
+            raw_clean = apply_verify_status_to_text(raw_clean, v_status)
         ts = float(created_at if created_at is not None else time.time())
         tids = self.brain.tokenizer.encode(f"{raw_clean}\n", add_special_tokens=False)
         if not tids:
@@ -12826,9 +12942,9 @@ class SubconsciousEngramEngine:
         with self._connect_db(target_lid) as conn:
             mid = self._next_engram_id(conn)
             conn.execute(
-                "INSERT INTO engrams(engram_id, created_at, updated_at, token_count, raw_text, token_ids_json) "
-                "VALUES (?, ?, ?, ?, ?, ?);",
-                (mid, ts, ts, len(tids), raw_clean, json.dumps(tids)),
+                "INSERT INTO engrams(engram_id, created_at, updated_at, token_count, raw_text, token_ids_json, verify_status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?);",
+                (mid, ts, ts, len(tids), raw_clean, json.dumps(tids), v_status or None),
             )
             conn.commit()
         self.doc_timestamps.setdefault(target_lid, {})[mid] = ts
@@ -12901,6 +13017,7 @@ class SubconsciousEngramEngine:
             "neuron_count": len(tids),
             "landmarks_indexed": max(1, syn_slots),
             "distilled_fact": raw_clean,
+            "verify_status": v_status,
             "superseded_engram_ids": [],
             "elapsed_ms": elapsed_ms,
             "synaptic_lobe_mb": self._lobe_disk_mb(target_lid),
@@ -13633,27 +13750,112 @@ class SubconsciousEngramEngine:
             raise ValueError(f"区块不存在：{lobe_id}")
         from .surgery import format_episodic_timestamp
 
-        out: List[Dict[str, Any]] = []
         with self._connect_db(lobe_id) as conn:
             rows = conn.execute(
-                "SELECT engram_id, created_at, COALESCE(updated_at, created_at), token_count, raw_text "
+                "SELECT engram_id, created_at, COALESCE(updated_at, created_at), token_count, raw_text, verify_status "
                 "FROM engrams ORDER BY engram_id DESC LIMIT ?;",
                 (max(1, min(1000, int(limit))),),
             ).fetchall()
-        for eid, cts, uts, tcnt, txt in rows:
-            out.append(
-                {
-                    "engram_id": int(eid),
-                    "lobe_id": lobe_id,
-                    "created_at": float(cts),
-                    "updated_at": float(uts),
-                    "created_time_str": format_episodic_timestamp(float(cts)),
-                    "updated_time_str": format_episodic_timestamp(float(uts)),
-                    "token_count": int(tcnt),
-                    "raw_text": str(txt),
-                }
+        return [self._engram_row_dict(lobe_id, r) for r in rows]
+
+    @staticmethod
+    def _engram_row_dict(lobe_id: str, row: Tuple[Any, ...]) -> Dict[str, Any]:
+        from .surgery import format_episodic_timestamp
+
+        eid, cts, uts, tcnt, txt, vst = row
+        return {
+            "engram_id": int(eid),
+            "lobe_id": lobe_id,
+            "created_at": float(cts),
+            "updated_at": float(uts),
+            "created_time_str": format_episodic_timestamp(float(cts)),
+            "updated_time_str": format_episodic_timestamp(float(uts)),
+            "token_count": int(tcnt),
+            "raw_text": str(txt),
+            "verify_status": normalize_verify_status(vst),
+        }
+
+    def get_engram(self, lobe_id: str, engram_id: int) -> Optional[Dict[str, Any]]:
+        """One stored engram (with its verify status), or None."""
+        if lobe_id not in self.lobes:
+            return None
+        with self._connect_db(lobe_id) as conn:
+            row = conn.execute(
+                "SELECT engram_id, created_at, COALESCE(updated_at, created_at), token_count, raw_text, verify_status "
+                "FROM engrams WHERE engram_id = ?;",
+                (int(engram_id),),
+            ).fetchone()
+        return self._engram_row_dict(lobe_id, row) if row else None
+
+    def list_engrams_by_verify_status(
+        self,
+        lobe_id: str,
+        statuses: List[str],
+        after_engram_id: int = -1,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Pending-verification engrams of `lobe_id`, ascending by id, strictly after `after_engram_id`."""
+        sts = [normalize_verify_status(s) for s in statuses]
+        sts = [s for s in sts if s]
+        if lobe_id not in self.lobes or not sts or not self._sqlite_path(lobe_id).exists():
+            return []
+        ph = ",".join("?" for _ in sts)
+        with self._connect_db(lobe_id) as conn:
+            rows = conn.execute(
+                "SELECT engram_id, created_at, COALESCE(updated_at, created_at), token_count, raw_text, verify_status "
+                f"FROM engrams WHERE verify_status IN ({ph}) AND engram_id > ? "
+                "ORDER BY engram_id ASC LIMIT ?;",
+                (*sts, int(after_engram_id), max(1, min(1000, int(limit)))),
+            ).fetchall()
+        return [self._engram_row_dict(lobe_id, r) for r in rows]
+
+    def count_engrams_by_verify_status(self, lobe_id: str, statuses: List[str]) -> int:
+        sts = [normalize_verify_status(s) for s in statuses]
+        sts = [s for s in sts if s]
+        if lobe_id not in self.lobes or not sts or not self._sqlite_path(lobe_id).exists():
+            return 0
+        ph = ",".join("?" for _ in sts)
+        with self._connect_db(lobe_id) as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM engrams WHERE verify_status IN ({ph});", tuple(sts)
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def set_engram_verify_status(self, lobe_id: str, engram_id: int, status: Optional[str]) -> bool:
+        """Change only the verify status (text and index untouched). Returns False if not found."""
+        if lobe_id not in self.lobes:
+            return False
+        st = normalize_verify_status(status)
+        with self._connect_db(lobe_id) as conn:
+            cur = conn.execute(
+                "UPDATE engrams SET verify_status = ? WHERE engram_id = ?;",
+                (st or None, int(engram_id)),
             )
-        return out
+            conn.commit()
+            return cur.rowcount > 0
+
+    def _lobes_have_unconfirmed(self, lobe_ids: List[str]) -> bool:
+        for lid in lobe_ids:
+            try:
+                if self.count_engrams_by_verify_status(lid, list(VERIFY_PENDING_STATUSES)) > 0:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def set_lobe_project_name(self, lobe_id: str, project_name: str) -> Dict[str, Any]:
+        """Bind (or clear with '') a unique project name to a category; project names never repeat."""
+        if lobe_id not in self.lobes:
+            raise ValueError("区块不存在")
+        clean = normalize_project_name(project_name)
+        if clean:
+            key = project_key(clean)
+            for lid, info in self.lobes.items():
+                if lid != lobe_id and project_key(getattr(info, "project_name", "")) == key:
+                    raise ValueError(f"项目名称「{clean}」已被记忆分类「{info.name}」（{lid}）占用，项目名称不可重复")
+        self.lobes[lobe_id].project_name = clean
+        self._save_manifest()
+        return {"ok": True, "lobe": dataclasses.asdict(self.lobes[lobe_id])}
 
     def update_memory(
         self,
@@ -13661,8 +13863,15 @@ class SubconsciousEngramEngine:
         new_text: str,
         lobe_id: str,
         updated_at: Optional[float] = None,
+        verify_status: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Update an existing engram strictly within `lobe_id` and refresh its timestamp + index."""
+        """
+        Update an existing engram strictly within `lobe_id` and refresh its timestamp + index.
+
+        `verify_status`: None derives the status from the text (unconfirmed tag kept -> stays
+        pending, tag removed -> confirmed); '' confirms and strips the tag; 'unconfirmed' /
+        'manual' marks it pending and appends the tag.
+        """
         from .surgery import format_episodic_timestamp
 
         if not lobe_id or lobe_id not in self.lobes:
@@ -13677,6 +13886,13 @@ class SubconsciousEngramEngine:
         clean = (new_text or "").strip()
         if not clean:
             raise ValueError("更新后的记忆内容不能为空")
+        if verify_status is not None:
+            new_status = normalize_verify_status(verify_status)
+            clean = apply_verify_status_to_text(clean, new_status)
+        else:
+            new_status = None  # resolved against the stored status below
+        if not clean:
+            raise ValueError("更新后的记忆内容不能为空")
 
         ts = float(updated_at if updated_at is not None else time.time())
         tids = self.brain.tokenizer.encode(f"{clean}\n", add_special_tokens=False)
@@ -13685,7 +13901,7 @@ class SubconsciousEngramEngine:
 
         with self._connect_db(lobe_id) as conn:
             row = conn.execute(
-                "SELECT created_at FROM engrams WHERE engram_id = ?;",
+                "SELECT created_at, verify_status FROM engrams WHERE engram_id = ?;",
                 (int(engram_id),),
             ).fetchone()
             if not row:
@@ -13696,10 +13912,16 @@ class SubconsciousEngramEngine:
                     "reason": "not_found",
                 }
             created_ts = float(row[0])
+            if new_status is None:
+                prev_status = normalize_verify_status(row[1])
+                if has_unconfirmed_tag(clean):
+                    new_status = prev_status or VERIFY_PENDING_STATUSES[0]
+                else:
+                    new_status = ""
             conn.execute(
-                "UPDATE engrams SET raw_text = ?, token_count = ?, token_ids_json = ?, updated_at = ? "
-                "WHERE engram_id = ?;",
-                (clean, len(tids), json.dumps(tids), ts, int(engram_id)),
+                "UPDATE engrams SET raw_text = ?, token_count = ?, token_ids_json = ?, updated_at = ?, "
+                "verify_status = ? WHERE engram_id = ?;",
+                (clean, len(tids), json.dumps(tids), ts, new_status or None, int(engram_id)),
             )
             conn.commit()
 
@@ -13754,6 +13976,8 @@ class SubconsciousEngramEngine:
             "updated_at": ts,
             "created_time_str": format_episodic_timestamp(created_ts),
             "updated_time_str": format_episodic_timestamp(ts),
+            "raw_text": clean,
+            "verify_status": new_status or "",
         }
 
     def delete_memory(self, engram_id: int, lobe_id: Optional[str] = None) -> Dict[str, Any]:
@@ -13974,7 +14198,7 @@ class SubconsciousEngramEngine:
         clean = name.strip()
         if not clean:
             raise ValueError("区块名称不能为空")
-        pol = self._check_policy(compile_policy) or "uncapped"
+        pol = self._check_policy(compile_policy) or COMPILE_POLICY_DEFAULT
         imode = self._check_index_mode(index_mode) or INDEX_MODE_DEFAULT_NEW
         kb = self._check_kv_bits(kv_bits)
         eff_kb = kb if kb is not None else KV_BITS_DEFAULT
@@ -14191,6 +14415,7 @@ class SubconsciousEngramEngine:
                     "name": info.name,
                     "lobe_type": info.lobe_type,
                     "description": info.description,
+                    "project_name": getattr(info, "project_name", "") or "",
                     "created_at": float(info.created_at),
                     "updated_at": float(info.updated_at or info.created_at),
                     "last_access_ts": float(self._access_map().get(lid, 0.0)),
@@ -14371,6 +14596,8 @@ class SubconsciousEngramEngine:
             "default_slot_budget": int(self.DEFAULT_SLOT_BUDGET),
             "compile_policies": list(COMPILE_POLICIES),
             "index_modes": list(INDEX_MODES),
+            "index_modes_stable": list(INDEX_MODES_STABLE),
+            "index_modes_experimental": list(INDEX_MODES_EXPERIMENTAL),
             "default_index_mode": INDEX_MODE_DEFAULT_NEW,
             "index_mode_labels": dict(INDEX_MODE_LABELS),
             "index_mode_short_labels": dict(INDEX_MODE_SHORT_LABELS),
@@ -14642,6 +14869,7 @@ class SubconsciousEngramEngine:
                         is_core_rule=(d_intent == "core_rule"),
                         inject_into_working_pool=True,
                         record_as_recent=True,
+                        verify_status=write_verify_status(self),
                     )
                     surgery_event["consciousness_intent"] = d_intent
                     field_mutated = True
@@ -14771,6 +14999,15 @@ class SubconsciousEngramEngine:
                         topo_txt = self._get_lobe_topology_map(lid_t)
                         if topo_txt:
                             direct_receipt_note += topo_txt
+                if len(q_lids) > 1 and (can_recall_memory or can_live_listen):
+                    mounted_names = "、".join(
+                        f"「{self.lobes[l].name}」" for l in q_lids if l in self.lobes
+                    )
+                    direct_receipt_note += MULTI_LOBE_SCREENING_NOTE.format(
+                        count=len(q_lids), names=mounted_names
+                    )
+                if self._lobes_have_unconfirmed(list(q_lids)):
+                    direct_receipt_note += UNCONFIRMED_SYSTEM_NOTE
                 if direct_receipt_note and msgs and msgs[0].get("role") == "system":
                     msgs[0]["content"] = f"{msgs[0]['content']}{direct_receipt_note}"
             prompt = self.brain.format_chat_prompt(

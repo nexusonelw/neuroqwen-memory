@@ -76,7 +76,7 @@ class ModelLessStudioTests(unittest.TestCase):
                 self.assertEqual(res.status_code, 503, path)
                 body = res.json()
                 self.assertTrue(body["needs_model"])
-                self.assertIn("模型管理", body["detail"])
+                self.assertRegex(body["detail"], "模型管理|Model manager")
 
     def test_model_free_routes_stay_reachable(self) -> None:
         for path in ("/api/status", "/api/runtime", "/api/models"):

@@ -34,6 +34,7 @@ import mlx_lm
 
 from . import runtime_paths
 from .platform_compat import atomic_replace
+from .ui_i18n import L
 
 DEFAULT_QWEN9B_ID = "Qwen3.5-9B-4bit"
 
@@ -222,22 +223,31 @@ def inspect_mlx_model_dir(
     """
     clean = (raw_path or "").strip()
     if not clean:
-        raise ValueError("模型路径不能为空，请输入本地 MLX 模型目录的绝对路径。")
+        raise ValueError(
+            L(
+                "模型路径不能为空，请输入本地 MLX 模型目录的绝对路径。",
+                "The model path cannot be empty; enter the absolute path of a local MLX model directory.",
+            )
+        )
 
     norm_path = os.path.abspath(os.path.expanduser(clean))
     if not os.path.exists(norm_path):
-        raise ValueError(f"路径不存在：{norm_path}")
+        raise ValueError(L(f"路径不存在：{norm_path}", f"Path does not exist: {norm_path}"))
 
     if os.path.isfile(norm_path):
         if norm_path.lower().endswith(".gguf"):
             raise ValueError(
-                "检测到 .gguf 文件：类脑突触直连引擎需要在 Apple Silicon 上直接操控 MLX "
-                "神经网络层权重张量（.safetensors 目录），不支持黑盒 GGUF 单文件。请选择本地 MLX 模型文件夹路径。"
+                L(
+                    "检测到 .gguf 文件：类脑突触直连引擎需要在 Apple Silicon 上直接操控 MLX "
+                    "神经网络层权重张量（.safetensors 目录），不支持黑盒 GGUF 单文件。请选择本地 MLX 模型文件夹路径。",
+                    "That is a .gguf file. The synaptic engine works directly on MLX layer weight tensors on Apple Silicon "
+                    "(a .safetensors directory) and does not support single GGUF files. Pick a local MLX model folder.",
+                )
             )
         norm_path = os.path.dirname(norm_path)
 
     if not os.path.isdir(norm_path):
-        raise ValueError(f"不是有效的模型文件夹：{norm_path}")
+        raise ValueError(L(f"不是有效的模型文件夹：{norm_path}", f"Not a valid model folder: {norm_path}"))
 
     gguf_files = glob.glob(os.path.join(norm_path, "*.gguf"))
     st_files = glob.glob(os.path.join(norm_path, "model*.safetensors")) or glob.glob(
@@ -258,37 +268,44 @@ def inspect_mlx_model_dir(
     if not st_files:
         if gguf_files:
             raise ValueError(
-                f"目录「{os.path.basename(norm_path)}」仅包含 GGUF 文件，缺少 MLX .safetensors 权重与 config.json。"
-                "请选择带 MLX 标识的模型目录（如 Qwen3.5 / Qwen3.8-MLX / gemma-4-*-MLX）。"
+                L(
+                    f"目录「{os.path.basename(norm_path)}」仅包含 GGUF 文件，缺少 MLX .safetensors 权重与 config.json。"
+                    "请选择带 MLX 标识的模型目录（如 Qwen3.5 / Qwen3.8-MLX / gemma-4-*-MLX）。",
+                    f"Directory “{os.path.basename(norm_path)}” only has GGUF files and lacks MLX .safetensors weights and config.json. "
+                    "Pick a directory marked MLX (e.g. Qwen3.5 / Qwen3.8-MLX / gemma-4-*-MLX).",
+                )
             )
-        raise ValueError(f"目录中未找到任何 .safetensors 权重文件：{norm_path}")
+        raise ValueError(L(f"目录中未找到任何 .safetensors 权重文件：{norm_path}", f"No .safetensors weight files in the directory: {norm_path}"))
 
     if not os.path.exists(cfg_path):
-        raise ValueError(f"目录中缺少 config.json 配置文件：{norm_path}")
+        raise ValueError(L(f"目录中缺少 config.json 配置文件：{norm_path}", f"The directory has no config.json: {norm_path}"))
 
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception as exc:
-        raise ValueError(f"解析 config.json 失败：{exc}") from exc
+        raise ValueError(L(f"解析 config.json 失败：{exc}", f"Failed to parse config.json: {exc}")) from exc
 
     model_type = str(cfg.get("model_type") or "").strip()
     tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     text_model_type = str(tc.get("model_type") or model_type).strip()
 
     if model_type in EXCLUDED_MODEL_TYPES and source not in ("custom", "downloaded"):
-        raise ValueError(f"纯视觉多模态包装类型 {model_type} 默认跳过自动挂载")
+        raise ValueError(L(f"纯视觉多模态包装类型 {model_type} 默认跳过自动挂载", f"Vision-only multimodal wrapper type {model_type} is skipped by default"))
 
     supported = _mlx_supported_model_types()
     if supported and model_type not in supported:
         raise ValueError(
-            f"当前环境的 mlx_lm 暂不支持 model_type='{model_type}'（支持 qwen3_5 / gemma4 / qwen3 / qwen2 / llama 等）。"
+            L(
+                f"当前环境的 mlx_lm 暂不支持 model_type='{model_type}'（支持 qwen3_5 / gemma4 / qwen3 / qwen2 / llama 等）。",
+                f"The installed mlx_lm does not support model_type='{model_type}' yet (supported: qwen3_5 / gemma4 / qwen3 / qwen2 / llama, etc.).",
+            )
         )
 
     num_layers = int(tc.get("num_hidden_layers") or cfg.get("num_hidden_layers") or 0)
     hidden_size = int(tc.get("hidden_size") or cfg.get("hidden_size") or 0)
     if num_layers <= 0 or hidden_size <= 0:
-        raise ValueError(f"config.json 缺少有效的层数或隐藏层维度信息：{norm_path}")
+        raise ValueError(L(f"config.json 缺少有效的层数或隐藏层维度信息：{norm_path}", f"config.json lacks a valid layer count or hidden size: {norm_path}"))
 
     is_moe = bool(
         tc.get("enable_moe_block")

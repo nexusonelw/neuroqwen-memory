@@ -121,7 +121,9 @@ and configure per-lobe index settings.
 
 Memory is partitioned into *lobes*, each independently configurable:
 
-- `index_mode` — `kv_budget`, `hidden_ms`, `key_2bit`, `hybrid_h_k2`
+- `index_mode` — `hidden_ms` (default) and `kv_budget`; `key_2bit` and
+  `hybrid_h_k2` are experimental and only selectable once "experimental index
+  architectures" is turned on under ⚙️ Settings → 🧪 Experimental features
 - `kv_bits` — 1, 2, 3 (default) or 4
 - `compile_policy` — `uncapped`, `auto_prune`, `full_rebuild`
 
@@ -154,16 +156,41 @@ OpenAI clients can talk to your local memory without modification.
 
 ### MCP server — give your coding agent a memory
 
-NeuroQwen ships an MCP (Model Context Protocol) server exposing single-argument
-natural-language memory tools:
+NeuroQwen ships an MCP (Model Context Protocol) server exposing natural-language
+memory tools. Each takes one required `request`, plus an optional `project`: a unique
+project name whose memories live in their own project-memory category (created on
+first write; reads, updates and deletes never leave it).
 
 | tool | what it does |
 |---|---|
-| `memory_query(request)` | auto-route → load 1..N lobes → answer |
-| `memory_add(request)` | write a timestamped memory chunk, auto-creating the lobe if needed |
-| `memory_update(request)` | locate the exact lobe + engram, update with a fresh timestamp |
-| `memory_delete(request)` | locate the exact lobe + engram, delete precisely |
-| `memory_route(request)` | general entry point, auto-detects the intent |
+| `memory_query(request, project?)` | auto-route → load 1..N lobes → answer |
+| `memory_add(request, project?)` | write a timestamped memory chunk, auto-creating the lobe if needed |
+| `memory_update(request, project?)` | locate the exact lobe + engram, update with a fresh timestamp |
+| `memory_delete(request, project?)` | locate the exact lobe + engram, delete precisely |
+| `memory_route(request, project?)` | general entry point, auto-detects the intent |
+| `memory_verify_list(category_id?, page_size?, cursor?)` | memory verification: page through unconfirmed memories (5 per page by default) |
+| `memory_verify_update(category_id, memory_id, decision, content?, evidence?)` | memory verification: `confirm` (optionally corrected) or `skip` to manual review |
+| `memory_result(task_id, wait_seconds?)` | claim the final result of the five memory tools above, by task id |
+
+**Asynchronous tasks**: the five memory tools accept the request and return a `task_id`
+immediately. The request joins the local FIFO queue (concurrency 1 by default, strict
+arrival order; same-category operations always serialize) and runs on the local model in
+turn. The client then claims the outcome with `memory_result`: it returns the moment the
+task finishes, and otherwise waits up to `wait_seconds` (default 25, max 600) before
+reporting the current queue stage — at which point the same `task_id` can simply be polled
+again, as many times as needed. So **a client tool-call timeout never loses a result**: the
+queue keeps running, and a finished result is held for 60 minutes before it is dropped (so
+nothing accumulates in memory). The tool descriptions and the MCP `instructions` spell this
+out, and tell the calling agent to repeat `memory_result` rather than resubmit the original
+request, which would duplicate writes. The studio's MCP tab shows how many tasks are
+pending and how many finished results are still unclaimed.
+
+**Memory verification** is off by default (Settings → 🛡️ 记忆校验). When on, every memory
+the local model writes or rewrites on its own is stored as unconfirmed and carries a
+`〔⚠未确认〕` tag that both the local model and external agents see. An external agent
+verifies them first via the two `memory_verify_*` tools (the studio's
+*记忆校验 → AI Agent 校验* page copies a ready-made prompt for it); anything it skips for
+lack of evidence lands in *记忆校验 → 人工校验* for you to confirm, edit or delete.
 
 One-click, idempotent config injection is supported for **Codex** (`~/.codex/config.toml`),
 **Claude Code** (`~/.claude.json`) and **Antigravity** (`~/.gemini/config/mcp_config.json`),

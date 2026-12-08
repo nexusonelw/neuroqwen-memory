@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NeuroQwen Memory · 它不是在搜索，它是在回忆</title>
+<link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+<div id="app">
+  <div id="frame">
+    <svg id="stage" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid meet" aria-label="NeuroQwen Memory explainer">
+      <defs>
+        <linearGradient id="gBrain" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#c4b5fd" />
+          <stop offset="0.55" stop-color="#8b5cf6" />
+          <stop offset="1" stop-color="#22d3ee" />
+        </linearGradient>
+        <radialGradient id="gHalo">
+          <stop offset="0" stop-color="rgba(56,225,255,0.35)" />
+          <stop offset="1" stop-color="rgba(56,225,255,0)" />
+        </radialGradient>
+        <radialGradient id="gSpot">
+          <stop offset="0" stop-color="rgba(167,139,250,0.22)" />
+          <stop offset="1" stop-color="rgba(167,139,250,0)" />
+        </radialGradient>
+        <linearGradient id="gTitle" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#38e1ff" />
+          <stop offset="0.5" stop-color="#a78bfa" />
+          <stop offset="1" stop-color="#f472b6" />
+        </linearGradient>
+        <linearGradient id="gVault" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#1e2b55" />
+          <stop offset="1" stop-color="#0b1229" />
+        </linearGradient>
+        <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="7" result="b" />
+          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="3" result="b" />
+          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <filter id="blur6" x="-20%" y="-20%" width="140%" height="140%">
+          <feGaussianBlur stdDeviation="6" />
+        </filter>
+        <marker id="arrowHead" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" fill="context-stroke" />
+        </marker>
+      </defs>
+      <rect width="1920" height="1080" fill="#060a17" />
+      <g id="bgLayer"></g>
+      <g id="sceneLayer"></g>
+      <g id="hudLayer"></g>
+    </svg>
+
+    <div id="caption" aria-live="polite"><div class="zh"></div><div class="en"></div></div>
+
+    <button id="bigPlay" type="button" aria-label="Play">
+      <span class="ring">▶</span>
+      <span class="lbl" data-zh="播放 · 记忆机制科普 · 约 4 分 44 秒" data-en="Play · how the memory works · 4:44">播放 · 记忆机制科普 · 约 4 分 44 秒</span>
+    </button>
+  </div>
+
+  <div id="controls">
+    <button id="btnPlay" type="button" title="播放 / 暂停 (Space)">▶</button>
+    <span id="time">0:00 / 0:00</span>
+    <div id="bar"><div id="barFill"></div><div id="barTicks"></div><div id="barHover"></div></div>
+    <button id="btnChapters" type="button" title="章节 (C)">☰ <span data-zh="章节" data-en="Chapters">章节</span></button>
+    <button id="btnLang" type="button" title="字幕语言 (L)">字幕：中文</button>
+    <button id="btnMusic" type="button" title="音乐 (M)">♪ <span data-zh="音乐" data-en="Music">音乐</span></button>
+    <select id="speed" title="播放速度">
+      <option value="0.75">0.75×</option>
+      <option value="1" selected>1×</option>
+      <option value="1.25">1.25×</option>
+      <option value="1.5">1.5×</option>
+    </select>
+    <button id="btnFull" type="button" title="全屏 (F)">⛶</button>
+  </div>
+
+  <div id="chapters" hidden></div>
+  <audio id="music" src="audio/soundtrack.m4a" preload="auto"></audio>
+</div>
+
+<script src="js/core.js"></script>
+<script src="js/beat.js"></script>
+<script src="js/scenes-1.js"></script>
+<script src="js/scenes-2.js"></script>
+<script src="js/scenes-3.js"></script>
+<script src="js/player.js"></script>
+</body>
+</html>

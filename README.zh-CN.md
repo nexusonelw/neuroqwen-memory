@@ -108,7 +108,8 @@ GGUF 目录会被主动拒绝——这里需要的是 MLX safetensors。
 
 记忆被切分成若干 *lobe*，每个都可独立配置：
 
-- `index_mode` —— `kv_budget`、`hidden_ms`、`key_2bit`、`hybrid_h_k2`
+- `index_mode` —— `hidden_ms`（默认）、`kv_budget`；`key_2bit` 与 `hybrid_h_k2`
+  属实验性架构，需先在「⚙️ 设置 → 🧪 实验性功能」中开启「实验性索引架构模式」才可选用
 - `kv_bits` —— 1、2、3（默认）或 4
 - `compile_policy` —— `uncapped`、`auto_prune`、`full_rebuild`
 
@@ -139,15 +140,33 @@ neuroqwen-cli chat "message"              # 一次性回答
 
 ### MCP 服务 —— 给你的编码 Agent 装上记忆
 
-NeuroQwen 自带 MCP（Model Context Protocol）服务，暴露的是单参数自然语言记忆工具：
+NeuroQwen 自带 MCP（Model Context Protocol）服务，暴露自然语言记忆工具。每个工具只有一个必填参数
+`request`，另有可选参数 `project`：项目名全局唯一不重复，该项目的记忆单独存放在自己的项目记忆分类中
+（首次写入时自动创建，查询 / 修改 / 删除绝不跨出该项目）。
 
 | 工具 | 作用 |
 |---|---|
-| `memory_query(request)` | 自动路由 → 加载 1..N 个分区 → 回答 |
-| `memory_add(request)` | 写入带时间戳的记忆块，分区不存在就自动创建 |
-| `memory_update(request)` | 定位到确切的 lobe + engram，用新时间戳更新 |
-| `memory_delete(request)` | 定位到确切的 lobe + engram，精确删除 |
-| `memory_route(request)` | 通用入口，自动判定意图 |
+| `memory_query(request, project?)` | 自动路由 → 加载 1..N 个分区 → 回答 |
+| `memory_add(request, project?)` | 写入带时间戳的记忆块，分区不存在就自动创建 |
+| `memory_update(request, project?)` | 定位到确切的 lobe + engram，用新时间戳更新 |
+| `memory_delete(request, project?)` | 定位到确切的 lobe + engram，精确删除 |
+| `memory_route(request, project?)` | 通用入口，自动判定意图 |
+| `memory_verify_list(category_id?, page_size?, cursor?)` | 记忆校验：分页获取未确认记忆（默认每页 5 条） |
+| `memory_verify_update(category_id, memory_id, decision, content?, evidence?)` | 记忆校验：`confirm` 确认（可附修正正文）或 `skip` 跳过转人工 |
+| `memory_result(task_id, wait_seconds?)` | 按任务编号取回上面 5 个记忆工具的最终结果 |
+
+**异步任务机制**：上面 5 个记忆工具都是异步受理。调用后立刻返回任务编号 `task_id`，请求进入本地
+FIFO 队列（默认并发 1，按到达顺序串行；同一记忆分类始终串行），由本地小模型依次执行。客户端随后用
+`memory_result` 取结果：任务完成的瞬间立即返回，未完成则最多等待 `wait_seconds`（默认 25 秒，最大
+600 秒）后返回当前排队状态，此时带着同一个 `task_id` 再调用即可，可反复调用。因此**客户端的工具调用
+超时不会丢失结果**：队列继续执行，结果在完成后保留 60 分钟，超时未取回才会清除（避免内存无限增长）。
+工具说明与 MCP `instructions` 里都写明了这套规则，并明确要求客户端 AI 只重复调用 `memory_result`、
+不要重新提交原请求，以免重复写入。工作台 MCP 标签页会显示待执行 / 已完成待取回的任务数。
+
+**记忆校验**默认关闭（系统设置 → 🛡️ 记忆校验）。开启后，本地小模型自行写入或改写的记忆都会标记为未确认，
+并带上本地模型与外部 Agent 都能看到的「〔⚠未确认〕」标识。先由外部 AI Agent 通过两个 `memory_verify_*`
+工具校验（工作台「记忆校验 → AI Agent 校验」页可一键复制现成提示词）；AI 因缺少依据而跳过的记忆进入
+「记忆校验 → 人工校验」，由你确认、修改或删除。
 
 在工作台的 MCP 标签页里，支持对 **Codex**（`~/.codex/config.toml`）、
 **Claude Code**（`~/.claude.json`）和 **反重力 Antigravity**（`~/.gemini/config/mcp_config.json`）

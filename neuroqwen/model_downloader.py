@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from . import runtime_paths
+from .ui_i18n import L
 
 #: Generic client name. Never carries user or machine identity.
 USER_AGENT = "NeuroQwen/9.0 (MLX model downloader)"
@@ -148,12 +149,12 @@ def resolve_channel(
     chosen = next((c for c in chans if c.channel_id == (channel_id or "hf")), None)
     if chosen is None:
         known = "、".join(c.channel_id for c in chans)
-        raise ValueError(f"未知下载渠道「{channel_id}」，可用渠道：{known}")
+        raise ValueError(L(f"未知下载渠道「{channel_id}」，可用渠道：{known}", f"Unknown download channel “{channel_id}”; available: {known.replace('、', ', ')}"))
     override = (endpoint_override or "").strip().rstrip("/")
     if override:
         parsed = urllib.parse.urlparse(override)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"自定义镜像地址无效（需 http(s)://开头）：{override}")
+            raise ValueError(L(f"自定义镜像地址无效（需 http(s)://开头）：{override}", f"Invalid custom mirror URL (must start with http(s)://): {override}"))
         chosen = DownloadChannel(
             channel_id=chosen.channel_id,
             label=f"{chosen.label} → {parsed.netloc}",
@@ -434,15 +435,23 @@ def _get_json(url: str, channel: DownloadChannel, **kw: Any) -> Any:
 def _human_net_error(exc: BaseException, channel: DownloadChannel) -> str:
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in (401, 403):
-            return (
+            return L(
                 f"{channel.label} 拒绝访问 (HTTP {exc.code})：该仓库可能需要授权，"
-                "请先在环境变量中设置 HF_TOKEN 后重启程序。"
+                "请先在环境变量中设置 HF_TOKEN 后重启程序。",
+                f"{channel.label} denied access (HTTP {exc.code}): the repo may require authorization; "
+                "set HF_TOKEN in the environment and restart.",
             )
         if exc.code == 404:
-            return f"{channel.label} 上不存在该仓库 (HTTP 404)，请检查仓库 ID 或换一个渠道。"
-        return f"{channel.label} 返回 HTTP {exc.code}：{exc.reason}"
+            return L(
+                f"{channel.label} 上不存在该仓库 (HTTP 404)，请检查仓库 ID 或换一个渠道。",
+                f"The repo does not exist on {channel.label} (HTTP 404); check the repo ID or try another channel.",
+            )
+        return L(f"{channel.label} 返回 HTTP {exc.code}：{exc.reason}", f"{channel.label} returned HTTP {exc.code}: {exc.reason}")
     if isinstance(exc, urllib.error.URLError):
-        return f"无法连接 {channel.endpoint}：{exc.reason}（可在渠道里切换国内镜像）"
+        return L(
+            f"无法连接 {channel.endpoint}：{exc.reason}（可在渠道里切换国内镜像）",
+            f"Cannot connect to {channel.endpoint}: {exc.reason} (try switching to a China mirror channel)",
+        )
     return f"{type(exc).__name__}: {exc}"
 
 
@@ -494,7 +503,7 @@ def normalize_repo_id(raw: str) -> str:
     """
     text = (raw or "").strip()
     if not text:
-        raise ValueError("请填写模型仓库 ID，例如 mlx-community/Qwen3.5-9B-4bit")
+        raise ValueError(L("请填写模型仓库 ID，例如 mlx-community/Qwen3.5-9B-4bit", "Enter a model repo ID, e.g. mlx-community/Qwen3.5-9B-4bit"))
     if "://" in text:
         parsed = urllib.parse.urlparse(text)
         parts = [p for p in parsed.path.split("/") if p]
@@ -510,11 +519,15 @@ def normalize_repo_id(raw: str) -> str:
     segs = [s for s in text.split("/") if s]
     if len(segs) != 2:
         raise ValueError(
-            f"仓库 ID 需为「组织/名称」两段格式（收到：{raw.strip()}），"
-            "例如 mlx-community/Qwen3.5-9B-4bit"
+            L(
+                f"仓库 ID 需为「组织/名称」两段格式（收到：{raw.strip()}），"
+                "例如 mlx-community/Qwen3.5-9B-4bit",
+                f"A repo ID must have two parts, “org/name” (got: {raw.strip()}), "
+                "e.g. mlx-community/Qwen3.5-9B-4bit",
+            )
         )
     if any(s in (".", "..") or "\\" in s for s in segs):
-        raise ValueError(f"仓库 ID 含非法路径片段：{raw.strip()}")
+        raise ValueError(L(f"仓库 ID 含非法路径片段：{raw.strip()}", f"The repo ID contains an illegal path segment: {raw.strip()}"))
     return "/".join(segs)
 
 
@@ -549,15 +562,24 @@ def _pick_model_root(files: List[RemoteFile], prefer: str = "") -> Tuple[str, Li
     if not complete:
         if any(f.path.endswith(".gguf") for f in files):
             raise ValueError(
-                "该仓库只提供 GGUF 权重。类脑突触直连引擎需要直接操控 MLX 张量"
-                "（config.json + .safetensors），请选择带 MLX / mlx 标识的仓库。"
+                L(
+                    "该仓库只提供 GGUF 权重。类脑突触直连引擎需要直接操控 MLX 张量"
+                    "（config.json + .safetensors），请选择带 MLX / mlx 标识的仓库。",
+                    "This repo only offers GGUF weights. The synaptic engine needs to work on MLX tensors directly "
+                    "(config.json + .safetensors); pick a repo marked MLX / mlx.",
+                )
             )
-        raise ValueError("该仓库未找到同目录下的 config.json + .safetensors 组合，无法作为 MLX 模型加载。")
+        raise ValueError(
+            L(
+                "该仓库未找到同目录下的 config.json + .safetensors 组合，无法作为 MLX 模型加载。",
+                "No directory in this repo has both config.json and .safetensors, so it cannot load as an MLX model.",
+            )
+        )
 
     prefer = (prefer or "").strip("/")
     if prefer:
         if prefer not in complete:
-            raise ValueError(f"指定的子目录「{prefer}」内没有完整的 MLX 权重。")
+            raise ValueError(L(f"指定的子目录「{prefer}」内没有完整的 MLX 权重。", f"Subfolder “{prefer}” does not contain complete MLX weights."))
         chosen = prefer
     elif "" in complete:
         chosen = ""
@@ -568,11 +590,20 @@ def _pick_model_root(files: List[RemoteFile], prefer: str = "") -> Tuple[str, Li
         }
         chosen = min(complete, key=lambda d: (sizes.get(d, 0), d))
         warnings.append(
-            f"仓库根目录没有权重，已自动选用子目录「{chosen}」"
-            + (f"（另有 {len(complete) - 1} 个候选目录被跳过）" if len(complete) > 1 else "")
+            L(
+                f"仓库根目录没有权重，已自动选用子目录「{chosen}」"
+                + (f"（另有 {len(complete) - 1} 个候选目录被跳过）" if len(complete) > 1 else ""),
+                f"No weights at the repo root; using subfolder “{chosen}”"
+                + (f" ({len(complete) - 1} other candidate folders skipped)" if len(complete) > 1 else ""),
+            )
         )
     if len(complete) > 1 and chosen == "":
-        warnings.append(f"已忽略 {len(complete) - 1} 个子目录中的其它量化副本，只下载根目录权重。")
+        warnings.append(
+            L(
+                f"已忽略 {len(complete) - 1} 个子目录中的其它量化副本，只下载根目录权重。",
+                f"Ignored other quantized copies in {len(complete) - 1} subfolders; downloading the root weights only.",
+            )
+        )
     return chosen, warnings
 
 
@@ -649,7 +680,7 @@ def probe_repo(
     except Exception as exc:
         raise ValueError(_human_net_error(exc, channel)) from exc
     if not listing:
-        raise ValueError(f"{channel.label} 返回的文件列表为空：{repo_id}")
+        raise ValueError(L(f"{channel.label} 返回的文件列表为空：{repo_id}", f"{channel.label} returned an empty file list: {repo_id}"))
 
     root, warnings = _pick_model_root(listing, subfolder)
     prefix = f"{root}/" if root else ""
@@ -661,7 +692,7 @@ def probe_repo(
         and _wanted(f.path)
     ]
     if not any(f.path.endswith(".safetensors") for f in picked):
-        raise ValueError(f"筛选后没有 .safetensors 权重可下载：{repo_id}")
+        raise ValueError(L(f"筛选后没有 .safetensors 权重可下载：{repo_id}", f"No .safetensors weights left to download after filtering: {repo_id}"))
 
     probe = RepoProbe(
         repo_id=repo_id,
@@ -679,7 +710,12 @@ def probe_repo(
         with _request(file_url(repo_id, channel, rev, cfg_rel), channel, timeout=30.0) as resp:
             cfg = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception as exc:
-        probe.warnings.append(f"未能预读 config.json（{type(exc).__name__}），将在下载完成后校验架构。")
+        probe.warnings.append(
+            L(
+                f"未能预读 config.json（{type(exc).__name__}），将在下载完成后校验架构。",
+                f"Could not prefetch config.json ({type(exc).__name__}); the architecture will be checked after download.",
+            )
+        )
         return probe
 
     tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
@@ -694,7 +730,12 @@ def probe_repo(
         or "moe" in probe.model_type.lower()
     )
     if probe.total_bytes <= 0:
-        probe.warnings.append("远端未提供文件大小，进度条将按已下载字节显示。")
+        probe.warnings.append(
+            L(
+                "远端未提供文件大小，进度条将按已下载字节显示。",
+                "The remote did not report file sizes; the progress bar will show downloaded bytes.",
+            )
+        )
     return probe
 
 
@@ -706,13 +747,20 @@ def check_supported(probe: RepoProbe) -> None:
 
     if probe.model_type in EXCLUDED_MODEL_TYPES:
         raise ValueError(
-            f"model_type='{probe.model_type}' 是纯视觉多模态包装，无法作为文本底座运行，已阻止下载。"
+            L(
+                f"model_type='{probe.model_type}' 是纯视觉多模态包装，无法作为文本底座运行，已阻止下载。",
+                f"model_type='{probe.model_type}' is a vision-only multimodal wrapper and cannot run as a text base; download blocked.",
+            )
         )
     supported = _mlx_supported_model_types()
     if supported and probe.model_type not in supported:
         raise ValueError(
-            f"当前环境的 mlx_lm 不支持 model_type='{probe.model_type}'，"
-            "下载后也无法加载（支持 qwen3_5 / gemma4 / qwen3 / qwen2 / llama 等），已阻止下载。"
+            L(
+                f"当前环境的 mlx_lm 不支持 model_type='{probe.model_type}'，"
+                "下载后也无法加载（支持 qwen3_5 / gemma4 / qwen3 / qwen2 / llama 等），已阻止下载。",
+                f"The installed mlx_lm does not support model_type='{probe.model_type}', so it could not load after "
+                "download either (supported: qwen3_5 / gemma4 / qwen3 / qwen2 / llama, etc.); download blocked.",
+            )
         )
 
 
@@ -887,9 +935,9 @@ def _validate_root(raw: Optional[str]) -> Path:
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise ValueError(f"保存目录不可创建：{root}（{exc}）") from exc
+        raise ValueError(L(f"保存目录不可创建：{root}（{exc}）", f"Cannot create the save directory: {root} ({exc})")) from exc
     if not os.access(root, os.W_OK):
-        raise ValueError(f"保存目录没有写入权限：{root}")
+        raise ValueError(L(f"保存目录没有写入权限：{root}", f"The save directory is not writable: {root}"))
     return root.resolve()
 
 
@@ -898,7 +946,12 @@ def safe_dir_name(raw: str) -> str:
     name = (raw or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = "".join(c if (c.isalnum() or c in "._-+") else "-" for c in name).strip(".-")
     if not cleaned:
-        raise ValueError(f"无法从「{raw}」推导出合法的本地目录名，请手动指定名称。")
+        raise ValueError(
+            L(
+                f"无法从「{raw}」推导出合法的本地目录名，请手动指定名称。",
+                f"Cannot derive a valid local directory name from “{raw}”; please give a name.",
+            )
+        )
     return cleaned[:120]
 
 
@@ -1034,7 +1087,7 @@ class DownloadManager:
             ev = self._cancels.get(job_id)
             if job is None or job.terminal or ev is None:
                 return False
-            job.message = "正在停止…（已下载的分片会保留，可稍后续传）"
+            job.message = L("正在停止…（已下载的分片会保留，可稍后续传）", "Stopping… (downloaded parts are kept for resuming later)")
         ev.set()
         return True
 
@@ -1093,7 +1146,12 @@ class DownloadManager:
         """Delete one staging directory. Only ever a ``.neuro_downloads`` child."""
         target = Path(os.path.expanduser((stage_path or "").strip())).resolve()
         if target.parent.name != STAGING_DIR_NAME or not (target / MANIFEST_NAME).is_file():
-            raise ValueError(f"只能清理 {STAGING_DIR_NAME} 下的未完成下载目录：{target}")
+            raise ValueError(
+                L(
+                    f"只能清理 {STAGING_DIR_NAME} 下的未完成下载目录：{target}",
+                    f"Only unfinished download directories under {STAGING_DIR_NAME} can be cleaned: {target}",
+                )
+            )
         shutil.rmtree(target, ignore_errors=True)
         return not target.exists()
 
@@ -1111,8 +1169,12 @@ class DownloadManager:
     ) -> DownloadJob:
         if self.active_count() >= _MAX_ACTIVE_JOBS:
             raise ValueError(
-                f"已有 {self.active_count()} 个下载任务在进行中（上限 {_MAX_ACTIVE_JOBS} 个），"
-                "请等待或先停止其中一个。"
+                L(
+                    f"已有 {self.active_count()} 个下载任务在进行中（上限 {_MAX_ACTIVE_JOBS} 个），"
+                    "请等待或先停止其中一个。",
+                    f"{self.active_count()} downloads are already running (limit {_MAX_ACTIVE_JOBS}); "
+                    "wait or stop one first.",
+                )
             )
         repo = normalize_repo_id(repo_id)
         root = _validate_root(dest_root)
@@ -1122,16 +1184,20 @@ class DownloadManager:
         # The one hard guarantee: an already-configured model is never overwritten.
         if (dest / "config.json").is_file():
             raise ValueError(
-                f"目标目录已存在同名模型「{local_name}」：{dest}\n"
-                "为保护已配置好的本地模型，下载不会覆盖它。如需重新下载请改用其它名称。"
+                L(
+                    f"目标目录已存在同名模型「{local_name}」：{dest}\n"
+                    "为保护已配置好的本地模型，下载不会覆盖它。如需重新下载请改用其它名称。",
+                    f"The target directory already has a model named “{local_name}”: {dest}\n"
+                    "To protect configured local models the download will not overwrite it. Use another name to download again.",
+                )
             )
         if dest.exists() and any(dest.iterdir()):
-            raise ValueError(f"目标目录已存在且非空：{dest}，请改用其它名称。")
+            raise ValueError(L(f"目标目录已存在且非空：{dest}，请改用其它名称。", f"The target directory exists and is not empty: {dest}; use another name."))
 
         with self._lock:
             for job in self._jobs.values():
                 if not job.terminal and job.dest_path == str(dest):
-                    raise ValueError(f"该目标目录已有下载任务在进行中：{dest}")
+                    raise ValueError(L(f"该目标目录已有下载任务在进行中：{dest}", f"A download into this directory is already running: {dest}"))
 
         stage = root / STAGING_DIR_NAME / local_name
         job = DownloadJob(
@@ -1147,7 +1213,7 @@ class DownloadManager:
             dest_path=str(dest),
             stage_path=str(stage),
             activate=bool(activate),
-            message="排队中…",
+            message=L("排队中…", "Queued…"),
         )
         cancel = threading.Event()
         thread = threading.Thread(
@@ -1167,7 +1233,7 @@ class DownloadManager:
         try:
             with self._lock:
                 job.status = "probing"
-                job.message = f"正在从 {channel.label} 读取仓库文件清单…"
+                job.message = L(f"正在从 {channel.label} 读取仓库文件清单…", f"Reading the repo file list from {channel.label}…")
 
             probe = probe_repo(
                 job.repo_id, channel, revision=job.revision, subfolder=job.subfolder
@@ -1182,26 +1248,33 @@ class DownloadManager:
                 job.model_type = probe.model_type
                 job.warnings = list(probe.warnings)
                 job.status = "downloading"
-                job.message = f"开始下载 {len(probe.files)} 个文件（{probe.size_gb} GB）"
+                job.message = L(
+                    f"开始下载 {len(probe.files)} 个文件（{probe.size_gb} GB）",
+                    f"Downloading {len(probe.files)} files ({probe.size_gb} GB)",
+                )
 
             stage.mkdir(parents=True, exist_ok=True)
             self._write_manifest(job, probe)
             self._transfer(job, channel, probe, cancel)
 
             if cancel.is_set():
-                self._finish(job, "cancelled", "已停止，分片保留在暂存目录，可随时续传。")
+                self._finish(
+                    job,
+                    "cancelled",
+                    L("已停止，分片保留在暂存目录，可随时续传。", "Stopped; parts are kept in the staging directory to resume any time."),
+                )
                 return
 
             with self._lock:
                 job.status = "installing"
-                job.message = "校验完成，正在装入模型目录…"
+                job.message = L("校验完成，正在装入模型目录…", "Verified; installing into the model directory…")
             self._install(job, stage)
 
             reg = self._registry.add_downloaded_model_path(job.dest_path)
             with self._lock:
                 job.model_id = getattr(reg, "model_id", "") or job.name
                 job.model_type = getattr(reg, "model_type", "") or job.model_type
-            self._finish(job, "done", f"下载完成并已加入模型列表：{job.name}")
+            self._finish(job, "done", L(f"下载完成并已加入模型列表：{job.name}", f"Downloaded and added to the model list: {job.name}"))
         except Exception as exc:  # noqa: BLE001 - every failure must reach the UI
             detail = str(exc) or f"{type(exc).__name__}"
             self._finish(job, "error", "", error=detail)
@@ -1286,7 +1359,11 @@ class DownloadManager:
                 list(pool.map(_one, pending))
 
         if errors:
-            raise ValueError("下载失败：" + errors[0] + (f"（另有 {len(errors) - 1} 个文件失败）" if len(errors) > 1 else ""))
+            raise ValueError(
+                L("下载失败：", "Download failed: ")
+                + errors[0]
+                + (L(f"（另有 {len(errors) - 1} 个文件失败）", f" ({len(errors) - 1} more files failed)") if len(errors) > 1 else "")
+            )
 
     def _fetch_file(
         self,
@@ -1345,7 +1422,7 @@ class DownloadManager:
 
         got = part.stat().st_size if part.is_file() else 0
         if remote.size > 0 and got != remote.size:
-            raise ValueError(f"文件大小校验不符（期望 {remote.size}，实到 {got}）")
+            raise ValueError(L(f"文件大小校验不符（期望 {remote.size}，实到 {got}）", f"File size mismatch (expected {remote.size}, got {got})"))
         progress.bump(remote.path, got)
         part.rename(local)
 
@@ -1355,15 +1432,20 @@ class DownloadManager:
         for leftover in stage.rglob("*.part"):
             leftover.unlink(missing_ok=True)
         if not (stage / "config.json").is_file():
-            raise ValueError(f"暂存目录缺少 config.json，拒绝装入：{stage}")
+            raise ValueError(L(f"暂存目录缺少 config.json，拒绝装入：{stage}", f"The staging directory has no config.json; refusing to install: {stage}"))
 
         dest = Path(job.dest_path)
         if (dest / "config.json").is_file():
-            raise ValueError(f"目标目录在下载期间出现了同名模型，已放弃装入以保护现有权重：{dest}")
+            raise ValueError(
+                L(
+                    f"目标目录在下载期间出现了同名模型，已放弃装入以保护现有权重：{dest}",
+                    f"A same-name model appeared in the target directory during download; install abandoned to protect existing weights: {dest}",
+                )
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             if any(dest.iterdir()):
-                raise ValueError(f"目标目录已存在且非空，已放弃装入：{dest}")
+                raise ValueError(L(f"目标目录已存在且非空，已放弃装入：{dest}", f"The target directory exists and is not empty; install abandoned: {dest}"))
             dest.rmdir()
         shutil.move(str(stage), str(dest))
 

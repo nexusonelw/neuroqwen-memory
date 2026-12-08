@@ -35,7 +35,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 import mlx.core as mx
 from mlx_lm import load
@@ -142,6 +142,13 @@ class BioBrainEngine:
     ]
 
     CHAT_PREFILL_STEP_SIZE = 512
+
+    # Splash 1.7.7 `kQwenDraftVocabulary` active vocabulary subset for 248,320-row Qwen models:
+    # Leading 148,288 rows (English, code, and CJK 95,726..148,274) + trailing 320 rows
+    # (chat, tool, and thinking special tokens) = 59.8% of lm_head rows covering 99.98% of tokens.
+    QWEN_DRAFT_VOCAB_HEAD = 148288
+    QWEN_DRAFT_VOCAB_TAIL = 320
+    QWEN_FULL_VOCAB_FLOOR = 248000
 
     def __init__(self, model_path: str, lobe_dir: Optional[str | Path] = None):
         # Cap MLX free buffer pool at 128 MB (default is 64 GB!) so freed Metal
@@ -1146,6 +1153,179 @@ class BioBrainEngine:
         for idx in self.fa_layer_indices:
             total += self.text_model.layers[idx].self_attn.synaptic_nbytes
         return total
+
+    def project_lm_head_subset(
+        self,
+        hidden: mx.array,
+        *,
+        force_full: bool = False,
+    ) -> Tuple[mx.array, Optional[Tuple[int, int, int]]]:
+        """
+        Project `hidden` through `lm_head` using Splash's `kQwenDraftVocabulary` subset
+        when running on 248k-vocab Qwen3.5/3.8 models and `force_full=False`.
+        Returns `(logits, slice_meta)` where `slice_meta` is `(head_rows, tail_start, full_vocab)`
+        or `None` when full vocabulary projection was used.
+        """
+        clm = self.causal_lm
+        head_mod = getattr(clm, "lm_head", None)
+        if force_full or self.model_family != "qwen3_5" or head_mod is None:
+            if head_mod is not None:
+                return head_mod(hidden), None
+            return self.text_model.embed_tokens.as_linear(hidden), None
+
+        w = getattr(head_mod, "weight", None)
+        if w is None or int(w.shape[0]) < self.QWEN_FULL_VOCAB_FLOOR:
+            return head_mod(hidden), None
+
+        v_tot = int(w.shape[0])
+        h_lim = self.QWEN_DRAFT_VOCAB_HEAD
+        t_start = v_tot - self.QWEN_DRAFT_VOCAB_TAIL
+        if hasattr(head_mod, "scales"):
+            gsz = int(getattr(head_mod, "group_size", 64))
+            bits = int(getattr(head_mod, "bits", 4))
+            biases = getattr(head_mod, "biases", None)
+            s = head_mod.scales
+            b_head = biases[:h_lim] if biases is not None else None
+            b_tail = biases[t_start:] if biases is not None else None
+            logits_head = mx.quantized_matmul(
+                hidden, w[:h_lim], s[:h_lim], b_head, transpose=True, group_size=gsz, bits=bits
+            )
+            logits_tail = mx.quantized_matmul(
+                hidden, w[t_start:], s[t_start:], b_tail, transpose=True, group_size=gsz, bits=bits
+            )
+        else:
+            logits_head = hidden @ mx.transpose(w[:h_lim])
+            logits_tail = hidden @ mx.transpose(w[t_start:])
+        return mx.concatenate([logits_head, logits_tail], axis=-1), (h_lim, t_start, v_tot)
+
+    @staticmethod
+    def map_subset_token_id(sub_tid: int, slice_meta: Optional[Tuple[int, int, int]]) -> int:
+        """Map an index from `project_lm_head_subset` back to the full vocabulary token ID."""
+        if slice_meta is None:
+            return int(sub_tid)
+        h_lim, t_start, _ = slice_meta
+        idx = int(sub_tid)
+        return idx if idx < h_lim else (t_start + (idx - h_lim))
+
+    @staticmethod
+    def propose_lookup_draft_tokens(
+        history_tokens: List[int],
+        max_draft: int = 8,
+        min_ngram: int = 3,
+        max_ngram: int = 5,
+    ) -> List[int]:
+        """
+        Splash 1.7.7 `model::LookupIndex` prompt-lookup drafter:
+        Finds the latest earlier occurrence of the trailing `3..5` tokens in `history_tokens`
+        and proposes up to `max_draft` following tokens (`L = 1 + len(draft) <= 16`) at zero
+        extra model weight cost.
+        """
+        n_tot = len(history_tokens)
+        cap = max(1, min(15, int(max_draft)))
+        if n_tot < min_ngram * 2:
+            return []
+        for n_len in range(min(max_ngram, n_tot // 2), min_ngram - 1, -1):
+            needle = history_tokens[-n_len:]
+            last_tok = needle[-1]
+            for pos in range(n_tot - n_len - 1, n_len - 2, -1):
+                if history_tokens[pos] == last_tok and history_tokens[pos - n_len + 1 : pos + 1] == needle:
+                    start = pos + 1
+                    end = min(n_tot - n_len, start + cap)
+                    if end > start:
+                        return [int(t) for t in history_tokens[start:end]]
+        return []
+
+    def verify_speculative_block(
+        self,
+        anchor_token: int,
+        draft_tokens: List[int],
+        cache: List[Any],
+        logits_processor: Optional[Any] = None,
+        history_tokens: Optional[List[int]] = None,
+    ) -> Tuple[List[int], int]:
+        """
+        Path 2 — DFlash / Lookup-Chain 1-Pass Block Verification (`L <= 16`):
+        Verifies `[anchor_token, *draft_tokens]` (up to 16 tokens) in ONE forward pass
+        across all persistent-synapse layers (scanning 4-bit persistent synapses once),
+        accepts the longest lossless greedy prefix + 1 bonus token, and rolls back any
+        rejected suffix from both `PersistentGatedDeltaNet` (`ArraysCache`) and
+        `KVCache` / `QuantizedKVCache`.
+        Returns `(emitted_tokens, accepted_draft_count)`.
+        """
+        d_lim = PersistentSynapticAttention.VERIFY_BLOCK_LIMIT - 1
+        draft = [int(t) for t in draft_tokens[:d_lim]]
+        if not draft:
+            inp = mx.array([[int(anchor_token)]], dtype=mx.int32)
+            logits = self.causal_lm(inp, cache=cache)
+            step_logits = logits[:, -1, :]
+            if logits_processor is not None:
+                ctx_arr = (
+                    mx.array([*history_tokens, int(anchor_token)], dtype=mx.int32)
+                    if history_tokens is not None
+                    else mx.array([int(anchor_token)], dtype=mx.int32)
+                )
+                step_logits = logits_processor(ctx_arr, step_logits)
+            next_tok = int(mx.argmax(step_logits, axis=-1).item())
+            return [next_tok], 0
+
+        gdn_snaps: Dict[int, Optional[Tuple[mx.array, mx.array]]] = {}
+        kv_offsets: Dict[int, int] = {}
+        for idx, c_slot in enumerate(cache):
+            if hasattr(c_slot, "offset"):
+                kv_offsets[idx] = int(c_slot.offset)
+            else:
+                gdn_snaps[idx] = PersistentGatedDeltaNet.snapshot_recurrent(c_slot)
+
+        block_ids = [int(anchor_token), *draft]
+        L_blk = len(block_ids)
+        inp = mx.array([block_ids], dtype=mx.int32)
+        all_logits = self.causal_lm(inp, cache=cache)
+        mx.eval(all_logits)
+
+        emitted: List[int] = []
+        accepted_draft = 0
+        running_hist = list(history_tokens) if history_tokens is not None else []
+        running_hist.append(int(anchor_token))
+
+        for pos_i in range(L_blk):
+            step_l = all_logits[:, pos_i, :]
+            if logits_processor is not None:
+                ctx_arr = mx.array(running_hist, dtype=mx.int32)
+                step_l = logits_processor(ctx_arr, step_l)
+            target_tok = int(mx.argmax(step_l, axis=-1).item())
+            emitted.append(target_tok)
+            if pos_i < len(draft):
+                if target_tok == draft[pos_i]:
+                    accepted_draft += 1
+                    running_hist.append(target_tok)
+                else:
+                    break
+
+        rejected_count = L_blk - (1 + accepted_draft)
+        if rejected_count > 0:
+            for idx, prev_off in kv_offsets.items():
+                c_slot = cache[idx]
+                target_off = prev_off + 1 + accepted_draft
+                cur_off = int(c_slot.offset)
+                trim_n = cur_off - target_off
+                if trim_n > 0:
+                    if hasattr(c_slot, "trim") and callable(c_slot.trim):
+                        c_slot.trim(trim_n)
+                    else:
+                        c_slot.offset = target_off
+            if gdn_snaps:
+                for idx, snap in gdn_snaps.items():
+                    PersistentGatedDeltaNet.restore_recurrent(cache[idx], snap)
+                if accepted_draft > 0:
+                    for idx, prev_off in kv_offsets.items():
+                        c_slot = cache[idx]
+                        trim_back = int(c_slot.offset) - prev_off
+                        if trim_back > 0 and hasattr(c_slot, "trim"):
+                            c_slot.trim(trim_back)
+                    acc_inp = mx.array([block_ids[: 1 + accepted_draft]], dtype=mx.int32)
+                    mx.eval(self.causal_lm(acc_inp, cache=cache))
+
+        return emitted, accepted_draft
 
 
 

@@ -45,10 +45,12 @@
 
   // ---------------------------------------------------------------- background: drifting neural field
   const bg = (function () {
+    const W = NQV.W;
+    const H = NQV.H;
     const rnd = NQV.rng(20261206);
     const nodes = [];
     for (let i = 0; i < 64; i++) {
-      nodes.push({ x: rnd() * 1920, y: rnd() * 1080, r: 1.5 + rnd() * 2.8, ph: rnd() * 6.28, sp: 0.15 + rnd() * 0.35 });
+      nodes.push({ x: rnd() * W, y: rnd() * H, r: 1.5 + rnd() * 2.8, ph: rnd() * 6.28, sp: 0.15 + rnd() * 0.35 });
     }
     const links = [];
     for (let i = 0; i < nodes.length; i++) {
@@ -56,7 +58,7 @@
         if (Math.hypot(nodes[i].x - nodes[j].x, nodes[i].y - nodes[j].y) < 230) links.push([i, j]);
       }
     }
-    const spot = NQV.el('rect', { width: 1920, height: 1080, fill: 'url(#gSpot)', opacity: 0.9 }, bgLayer);
+    const spot = NQV.el('rect', { width: W, height: H, fill: 'url(#gSpot)', opacity: 0.9 }, bgLayer);
     const lg = NQV.el('g', { stroke: '#2a3d72', 'stroke-width': 1.2 }, bgLayer);
     const ng = NQV.el('g', { fill: '#5b78c4' }, bgLayer);
     const lineEls = links.map(function () {
@@ -95,7 +97,7 @@
     const box = NQV.rect(g, 56, 44, 600, 58, { r: 29, fill: 'rgba(13,21,48,0.85)', stroke: C.line });
     const num = NQV.text(g, 84, 83, '01', { size: 24, fill: C.cyan, weight: 700, mono: true });
     const ttl = NQV.text(g, 130, 83, '', { size: 26, fill: C.ink, weight: 650 });
-    const brand = NQV.text(g, 1864, 82, 'NeuroQwen Memory', { size: 24, fill: C.faint, anchor: 'end', weight: 700, ls: 1 });
+    const brand = NQV.text(g, NQV.W - 56, 82, 'NeuroQwen Memory', { size: 24, fill: C.faint, anchor: 'end', weight: 700, ls: 1 });
     brandEl = brand;
     return function (idx, local) {
       const s = scenes[idx];
@@ -165,12 +167,14 @@
       box.setAttribute('stroke', glow > 0.02 ? (cur.contrast ? C.amber : C.cyan) : C.line);
       box.setAttribute('stroke-opacity', (0.4 + 0.6 * glow).toFixed(2));
       const o = Math.min(1, NQV.seg(age, 0, 0.12));
-      NQV.place(g, 1864, 73, 0.86 + 0.14 * pop, 0, o);
+      // landscape: top-right corner; portrait: a second row under the chapter chip
+      if (NQV.PORTRAIT) NQV.place(g, 56 + w, 152, 0.86 + 0.14 * pop, 0, o);
+      else NQV.place(g, NQV.W - 56, 73, 0.86 + 0.14 * pop, 0, o);
       return o;
     };
   })();
 
-  const flash = NQV.el('rect', { width: 1920, height: 1080, fill: '#bfe9ff', opacity: 0, 'pointer-events': 'none' }, hudLayer);
+  const flash = NQV.el('rect', { width: NQV.W, height: NQV.H, fill: '#bfe9ff', opacity: 0, 'pointer-events': 'none' }, hudLayer);
 
   // ---------------------------------------------------------------- scenes
   let updaters = [];
@@ -206,8 +210,9 @@
     bg(t, drums ? NQV.kickAt(t, energy) * (energy >= 3 ? 1 : 0.7) : 0);
     updaters[idx](local);
     hud(idx, local);
-    // the source chip takes the brand's place in the top-right corner
-    if (source(idx, local) > 0) NQV.op(brandEl, 0);
+    // landscape: the source chip takes the brand's place in the top-right corner
+    const srcOn = source(idx, local);
+    if (!NQV.PORTRAIT && srcOn > 0) NQV.op(brandEl, 0);
     NQV.op(flash, idx === 0 ? 0 : 0.16 * Math.exp(-local * 7));
     renderCaption(idx, local);
     renderBar(t);

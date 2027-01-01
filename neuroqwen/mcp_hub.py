@@ -88,8 +88,21 @@ _ASYNC_GUIDE = (
     f"\n5. 结果仅保留 {_TTL_MINUTES} 分钟，请在拿到 `task_id` 后尽快取回，不要搁置到下一个话题再取。"
 )
 
+_WORKFLOW_GUIDE = (
+    "\n【AI 任务执行记忆闭环规范 · 必须遵守（先查后存）】"
+    "\n1. 执行任务前先查询记忆：AI 在开始分析需求、阅读/修改代码、排查故障、设计方案或回答问题之前，"
+    "必须优先调用 `memory_query`（或 `memory_route`）查询当前项目或相关主题下是否已存在需要的记忆内容"
+    "（包括架构设计约束、核心模块实现细节、接口契约、历史踩坑经验与用户开发偏好），避免重复探索或违背既有约定；"
+    "\n2. 执行任务后将记忆存储过去：AI 在完成任务、修复 Bug、落地功能/重构、理清关键调用链路、达成技术决策或获知用户长期偏好之后，"
+    "必须主动调用 `memory_add`（若属于对既有记忆的变更或修正则调用 `memory_update` / `memory_route`）把沉淀出的关键记忆存储到记忆库；"
+    "\n3. AI 写入记忆描述规范：写入的记忆描述必须自包含、准确且高信噪比，建议写明「所属项目或分类上下文 + 涉及的模块/组件/关键文件路径 + "
+    "核心实现机制、架构规则、Bug 根因与修复结论或用户偏好」，确保后续跨会话检索时无需依赖当前对话上下文即可直接理解与复用；"
+    "切勿将无意义的冗长终端报错堆栈、一次性临时调试输出或未经核实的猜测写入记忆。"
+)
+
 _COMMON_GUIDE = (
-    "\n【项目记忆】若记忆属于某个具体项目，请同时传入 `project`（项目名，唯一不重复），"
+    _WORKFLOW_GUIDE
+    + "\n【项目记忆】若记忆属于某个具体项目，请同时传入 `project`（项目名，唯一不重复），"
     "该项目的记忆会单独存放在自己的项目记忆分类中，不与其他项目或通用记忆混用。"
     "\n【补全自动合并】若本次内容讲的是某条已有记忆的同一件事，只是补充了细节、缩小了范围或更正了旧说法，"
     "系统会在同一分类内自动定位该条记忆并就地合并更新（结果中 `memory_action=\"updated\"`，并给出更新前后的正文），"
@@ -102,7 +115,9 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "memory_query",
         "description": (
-            "查询 NeuroQwen 全局核心记忆库。只需传入一句自然语言描述（例如：「帮我查询 xxx 项目的某模块是如何实现的」）。"
+            "【任务执行前必调 · 先查记忆】查询 NeuroQwen 全局核心记忆库。"
+            "AI 在执行任何编码、调试、重构、架构分析或问答任务之前，必须先调用本工具查询是否已存在需要的项目背景、架构规范、模块实现、历史修复经验或用户偏好。"
+            "只需传入一句自然语言描述（例如：「帮我查询 xxx 项目的某模块是如何实现的」）。"
             "核心路由记忆（3-bit KV）会自动根据描述匹配一个或多个全局项目记忆分类，按需自动加载后进行深度检索并回答；"
             "若目标记忆分类不存在，会明确返回「记忆分类 xxx 不存在」。\n"
             "支持的不同调用能力与典型用法：\n"
@@ -117,7 +132,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "request": {
                     "type": "string",
                     "description": (
-                        "自然语言查询描述，建议指明目标项目或主题名称及想查询的具体问题。"
+                        "自然语言查询描述（AI 执行任务前先查询所需记忆），建议指明目标项目或主题名称及想查询的具体问题。"
                         "可按不同需求组织传入内容：如传入特定要求以获取类似的相关记忆、指定「某记忆分类」并附加要求获取该分类下与 xxx 相关的记忆内容，或同时描述多个相关主题以触发跨分类联合检索。"
                     ),
                 },
@@ -130,12 +145,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "memory_add",
         "description": (
-            "向 NeuroQwen 全局核心记忆库新增一条带时间戳的独立记忆分块。"
-            "只需传入一句自然语言描述（例如：「在 xxx 项目中记录：登录态改用 Redis 滑动过期」）。"
+            "【任务执行后必调 · AI 写入记忆】向 NeuroQwen 全局核心记忆库新增一条带时间戳的独立记忆分块。"
+            "AI 在执行完开发、重构、Bug 修复、方案设计任务，或总结出关键模块规律、架构约束与用户偏好后，必须主动调用本工具将沉淀出的记忆内容存储过去。"
+            "只需传入一句清晰完整的自然语言记忆描述（例如：「在 xxx 项目中记录：登录态改用 Redis 滑动过期（TTL 30m），会话校验统一收敛在 auth/session.py」）。"
             "若目标记忆分类已存在则直接写入；若目标记忆分类尚不存在，会自动创建新的全隐藏层全局记忆分类及约 200 字简介描述，同步到核心路由后再写入。\n"
             "支持的不同调用能力与典型用法：\n"
             "1. 指定记忆分类精准写入：明确指明目标记忆分类或项目名称及待保存内容（例如：「存入「个人书签」记忆分类：…」或「在 xxx 项目中记录：…」），系统会先加载目标分类并通过意识召回检索相似记忆，再把完整原文交给 AI 整理成记忆正文后写入（已有相同记忆则不重复写入），最后由 AI 汇报存储位置与内容；\n"
-            "2. 自动归类或自动建类写入：直接传入事实陈述、技术结论、偏好或笔记内容而无需提前创建分类，核心路由会自动匹配最契合的已有分类写入；若无匹配分类，则自动创建新的全局记忆分类与简介后再写入。"
+            "2. 自动归类或自动建类写入：直接传入事实陈述、技术结论、偏好或笔记内容而无需提前创建分类，核心路由会自动匹配最契合的已有分类写入；若无匹配分类，则自动创建新的全局记忆分类与简介后再写入；\n"
+            "3. AI 写入记忆描述撰写规范（如何写出高质量可复用记忆）：\n"
+            "   - 写明归属与定位：包含项目/分类名称（项目记忆请同时传 `project` 参数）以及涉及的核心模块、函数或文件路径；\n"
+            "   - 写明关键事实与机制：清晰陈述最终落地的实现方案、架构不变量、接口约定、Bug 根因与修复手段、构建验证命令或用户明确要求的工作流偏好，保证单条记忆自包含、跨会话直接可读可用；\n"
+            "   - 杜绝低价值噪音：只写入经核实的有效结论与持久事实，不要写入大段临时报错日志、未验证的猜测或一次性对话寒暄。"
         ) + _COMMON_GUIDE,
         "inputSchema": {
             "type": "object",
@@ -143,7 +163,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "request": {
                     "type": "string",
                     "description": (
-                        "自然语言新增描述，说明目标项目/分类名称以及需要持久化的记忆内容。"
+                        "AI 写入记忆的自然语言描述（任务执行完成后沉淀存储）。"
+                        "请以自包含、高信噪比的完整陈述写明：所属项目或分类上下文、关键模块/文件路径，以及需要持久化的核心实现结论、架构约束、问题根因与修复方案或用户偏好。"
                         "支持明确指定写入某个已有或新建的记忆分类，也支持直接传入完整事实/笔记内容交由核心路由自动归类或建类保存。"
                     ),
                 },
@@ -156,7 +177,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "memory_update",
         "description": (
-            "修改/更新 NeuroQwen 全局记忆库中指定分类下的某条已有记忆，并自动刷新更新时间戳。"
+            "【既有记忆演进与修正】修改/更新 NeuroQwen 全局记忆库中指定分类下的某条已有记忆，并自动刷新更新时间戳。"
+            "当 AI 在执行任务过程中发现既有实现、配置策略、架构规则或用户偏好发生变更（与任务前查询到的旧记忆不一致）时，应在任务完成后调用本工具同步更新对应记忆。"
             "只需传入一句自然语言描述（例如：「把 xxx 项目中关于缓存失效策略的记忆更新为：改为 15 分钟 TTL」或指定记忆编号 #3）。\n"
             "支持的不同调用能力与典型用法：\n"
             "1. 按「分类 + 记忆编号 #ID」精准更新：明确指明目标记忆分类、记忆编号（如 `#3`）及更新后的完整内容，直接定位并刷新该条记忆；\n"
@@ -206,13 +228,15 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "memory_route",
         "description": (
-            "NeuroQwen 核心记忆路由统一入口（支持查询、新增、修改、删除及创建新的全隐藏层全局记忆分类）。"
+            "NeuroQwen 核心记忆路由统一入口（支持查询、新增、修改、删除记忆，以及由 AI 决策执行的记忆路由创建、编辑重命名/改简介、合并路由直接迁移 KV Cache 并删旧路由、删除整个路由）。"
+            "可用于贯穿 AI「执行任务前先查询相关记忆、执行任务后将关键结论与经验沉淀写入记忆」的完整闭环："
             "只需传入一个自然语言描述参数，核心路由会自动判断意图并按需加载目标记忆分类后执行。\n"
             "支持的不同调用能力与典型用法：\n"
-            "1. 按要求获取类似的相关记忆：传入需求、场景或主题条件，自动匹配一个或多个记忆分类召回类似或相关的历史记忆；\n"
+            "1. 按要求获取类似的相关记忆（任务前检索）：传入需求、场景或主题条件，自动匹配一个或多个记忆分类召回类似或相关的历史记忆；\n"
             "2. 定向获取指定记忆分类下与 xxx 相关的记忆内容：在请求中指明目标记忆分类及具体要求，精准检索该分类下的相关内容；\n"
-            "3. 新增、更新、删除记忆或显式创建新记忆分类：用自然语言直接描述写入、修改、删除或建类需求（如：「创建一个名为 xxx 的全局记忆分类，用于记录…」），由核心路由自动分派执行；\n"
-            "4. 结合记忆的综合问答与顺手归档：提出开放式问题时自动检索相关分类辅助回答，若请求中包含值得长期记住的事实或偏好也会自动去重归档。"
+            "3. 新增、更新、删除记忆与跨分类移动单条记忆（任务后写入与演进）：用自然语言清晰描述模块上下文与事实结论以写入、修改、删除或移动记忆（如：「在 xxx 项目中记录：…」），由核心路由自动分派执行；\n"
+            "4. 记忆路由管理（全由 AI 决策核对后执行）：支持创建新路由、编辑路由（重命名或修改/补充/重写简介，如：「把路由 A 重命名为 B 并更新简介为…」）、合并记忆路由（将源路由全部数据与 KV Cache 零遗漏直接迁移到目标路由 KV Cache 上并删除旧路由及其 KV Cache，如：「把路由 A 合并到路由 B」）、以及删除整个记忆路由（如：「删除废弃路由 X」）；\n"
+            "5. 结合记忆的综合问答与顺手归档：提出开放式问题时自动检索相关分类辅助回答，若请求中包含值得长期记住的事实或偏好也会自动去重归档。"
         ) + _COMMON_GUIDE,
         "inputSchema": {
             "type": "object",
@@ -220,8 +244,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "request": {
                     "type": "string",
                     "description": (
-                        "自然语言记忆操作请求（查询 / 新增 / 修改 / 删除 / 创建新分类）。"
-                        "可传入条件以获取类似的相关记忆、指定某个记忆分类获取其下与 xxx 相关的记忆内容，或直接描述新增/更新/删除/新建分类/结合记忆问答等任意记忆诉求。"
+                        "自然语言记忆操作请求（查询 / 新增 / 修改 / 删除记忆 / 创建、编辑、合并、删除记忆路由）。"
+                        "可传入条件以获取类似的相关记忆、指定某个记忆分类获取其下与 xxx 相关的记忆内容，或直接描述新增/更新/删除/新建路由/重命名或改简介/合并路由/删除路由/结合记忆问答等任意记忆诉求。"
                     ),
                 },
                 "project": _PROJECT_PROP,
@@ -488,12 +512,29 @@ async def handle_mcp_jsonrpc(
                 },
                 "instructions": (
                     "NeuroQwen v9 Global Core Router Memory Center. "
+                    "MANDATORY AI MEMORY WORKFLOW (Query Before Task -> Store After Task): "
+                    "(1) BEFORE starting any task (coding, debugging, refactoring, architectural design, or answering "
+                    "domain/project questions), ALWAYS query memory FIRST via `memory_query` (or `memory_route`, passing "
+                    "`project` when working inside a specific codebase/project) to check whether relevant historical "
+                    "memories, architecture constraints, module implementation details, prior bug fixes, or user "
+                    "preferences already exist. "
+                    "(2) AFTER completing the task (landing changes, fixing a bug, making a technical/architectural "
+                    "decision, mapping a core call chain, or learning a durable user preference), ALWAYS store the "
+                    "distilled findings back into memory via `memory_add` (or `memory_update` if an existing stored "
+                    "rule/implementation changed). "
+                    "(3) AI MEMORY WRITING GUIDELINES: write self-contained, high-signal factual descriptions specifying "
+                    "the project/category context, relevant module or file paths, and the verified mechanism, architectural "
+                    "invariant, root-cause fix, or user preference so future sessions can reuse it directly without "
+                    "conversational context; do NOT store noisy raw terminal logs, transient trial-and-error output, or "
+                    "unverified guesses. "
                     "Use memory_query / memory_add / memory_update / memory_delete / memory_route "
                     "with a single natural-language `request` parameter mentioning the target project/category. "
                     "Supports flexible natural-language calling patterns such as passing criteria/requirements to "
                     "retrieve similar or related memories across matched categories, passing requirements to fetch "
                     "specific xxx-related memory content under a named memory category, cross-category joint queries, "
-                    "auto-categorized or explicit-category writes, and category-scoped updates/deletes by #ID or keywords. "
+                    "auto-categorized or explicit-category writes, category-scoped updates/deletes by #ID or keywords, "
+                    "and AI-decided memory route management via `memory_route` (editing a route's name/description, "
+                    "merging routes with zero-omission direct KV-cache migration and source KV deletion, or deleting a route). "
                     "Project memory: when the memory belongs to a specific project, also pass `project` (a unique project "
                     "name, kept identical across calls); that project's memories live in their own category, created on first write. "
                     f"Memory verification: memories marked {UNCONFIRMED_TAG} were written by the local AI and are not yet verified. "

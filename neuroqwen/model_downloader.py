@@ -226,6 +226,11 @@ CATALOG: Tuple[CatalogEntry, ...] = (
         note="32 层中量级，16 GB 机器上长期常驻的平衡选择",
     ),
     CatalogEntry(
+        "qwen35-4b-mlx-8bit", "mlx-community/Qwen3.5-4B-MLX-8bit", "Qwen3.5-4B-MLX-8bit",
+        "qwen3_5", "qwen3_5", 32, 2560, 4.78, 8, recommended=True,
+        note="32 层 4B 8-bit 量化，高信噪比且显存约 4.8 GB",
+    ),
+    CatalogEntry(
         "qwen35-2b-mlx-4bit", "mlx-community/Qwen3.5-2B-MLX-4bit", "Qwen3.5-2B-MLX-4bit",
         "qwen3_5", "qwen3_5", 24, 2048, 1.60, 4,
         note="轻量 24 层，适合后台 MCP 常驻与快速验证",
@@ -254,6 +259,11 @@ CATALOG: Tuple[CatalogEntry, ...] = (
         "qwen35-35b-a3b-4bit", "mlx-community/Qwen3.5-35B-A3B-4bit", "Qwen3.5-35B-A3B-4bit",
         "qwen3_5", "qwen3_5_moe", 40, 2048, 18.99, 4, is_moe=True, num_experts=256,
         note="256 专家 MoE，激活 3B，需 ≥32 GB 统一内存",
+    ),
+    CatalogEntry(
+        "qwen38-9b-mlx-4bit", "keXjos/Qwen3.8-9B-mlx-4Bit", "Qwen3.8-9B-mlx-4Bit",
+        "qwen3_5", "qwen3_5", 32, 4096, 4.69, 4, recommended=True,
+        note="Qwen3.8 9B 4-bit 纯文本 MLX，32 层 GDN+全注意力全特性原生适配",
     ),
     CatalogEntry(
         "qwen38-27b-4bit", "mlx-community/Qwen3.8-27B-4bit", "Qwen3.8-27B-4bit",

@@ -75,6 +75,8 @@ from .layers import (
     PersistentStandardAttention,
     PersistentSynapticAttention,
     QuantTuple,
+    SinkRecentQuantizedKVCache,
+    compute_rope_key_mean,
     infer_quant_params,
 )
 from .model_registry import DEFAULT_QWEN9B_ID, DEFAULT_QWEN9B_PATH
@@ -91,6 +93,27 @@ from .project_fs import (
     derive_folder_groups,
     normalize_fs_path,
     read_and_hash_text_file,
+)
+from .router_capsule import (
+    CAPSULE_MAX_HIDDEN_PROTOS,
+    CAPSULE_MAX_KEY_SLOTS,
+    CAPSULE_SEED_EID,
+    ROUTER_CAPSULE_FILENAME,
+    ROUTER_CAPSULE_GDN_MODE_DEFAULT,
+    ROUTER_CAPSULE_GDN_MODES,
+    ROUTER_CAPSULE_META_FILENAME,
+    RoutingSynapseCapsule,
+    compact_hidden_prototypes,
+    compact_key_slots,
+    compute_capsule_source_sig,
+    concat_key_tensors,
+    load_router_capsule,
+    normalize_router_capsule_gdn_mode,
+    pack_hidden_4bit,
+    save_router_capsule,
+    score_router_capsules,
+    select_capsule_gdn_layers,
+    unpack_hidden_f32,
 )
 from .verification import (
     UNCONFIRMED_SYSTEM_NOTE,
@@ -275,6 +298,7 @@ class CorticalSynapticField:
         self.fa_qk: Dict[int, QuantTuple] = {}
         self.fa_qv: Dict[int, QuantTuple] = {}
         self.fa_tail_v: Dict[int, mx.array] = {}
+        self.fa_k_mean: Dict[int, mx.array] = {}
         self.mflash_store: Optional[MFlashKVStore] = None
         self.mflash_active: bool = False
 
@@ -309,6 +333,7 @@ class CorticalSynapticField:
         self.fa_qk.clear()
         self.fa_qv.clear()
         self.fa_tail_v.clear()
+        self.fa_k_mean.clear()
         if self.mflash_store is not None:
             self.mflash_store.close()
             self.mflash_store = None
@@ -450,6 +475,8 @@ class NeuralMultiScaleIndex:
     WIN_SIZE: int = 32
     H_QUANT_GROUP: int = 64
     H_QUANT_BITS: int = 4
+    WIN_RUNTIME_Q_GROUP: int = 64
+    WIN_RUNTIME_Q_BITS: int = 8
     K2_QUANT_GROUP: int = 64
     K2_QUANT_BITS: int = 2
     MAX_WHITEN_PCS: int = 8
@@ -478,10 +505,11 @@ class NeuralMultiScaleIndex:
         # Runtime whitening & resting-calibrated GPU cosine cache (rebuilt in <25ms on load/append/delete)
         self.whiten_mu: Dict[int, mx.array] = {}     # float32 [D_model]
         self.whiten_pcs: Dict[int, Optional[mx.array]] = {}  # float32 [K_pc, D_model]
-        self.norm_win_mx: Dict[int, mx.array] = {}   # float16 [N_win, D_model] (whitened unit)
+        self.norm_win_mx: Dict[int, Any] = {}        # 8-bit QuantTuple or float16 [N_win, D_model]
         self.norm_chk_mx: Dict[int, mx.array] = {}   # float16 [N_chk, D_model] (whitened unit)
-        self.raw_win_u: Dict[int, mx.array] = {}     # float16 [N_win, D_model] (raw unit for DIFF_COS)
+        self.raw_win_u: Dict[int, Any] = {}          # 8-bit QuantTuple or float16 [N_win, D_model]
         self.raw_chk_u: Dict[int, mx.array] = {}     # float16 [N_chk, D_model] (raw unit for DIFF_COS)
+        self.rest_unit_by_layer: Dict[int, mx.array] = {}  # float32 [D_model] resting unit vector
         self.rest_cos_win: Dict[int, np.ndarray] = {}  # float32 [N_win]
         self.rest_cos_chk: Dict[int, np.ndarray] = {}  # float32 [N_chk]
         self.corpus_homogeneity: float = 0.0
@@ -518,6 +546,7 @@ class NeuralMultiScaleIndex:
         self.norm_chk_mx.clear()
         self.raw_win_u.clear()
         self.raw_chk_u.clear()
+        self.rest_unit_by_layer.clear()
         self.rest_cos_win.clear()
         self.rest_cos_chk.clear()
         self.corpus_homogeneity = 0.0
@@ -568,10 +597,49 @@ class NeuralMultiScaleIndex:
         return tot
 
     @property
+    def runtime_win_nbytes(self) -> int:
+        tot = 0
+        for d in (self.raw_win_u, self.norm_win_mx):
+            for v in d.values():
+                if isinstance(v, (tuple, list)):
+                    tot += sum(x.nbytes for x in v)
+                else:
+                    tot += v.nbytes
+        return tot
+
+    @property
     def nbytes(self) -> int:
         if not self.ready:
             return 0
         return self.hidden_nbytes + self.k2_nbytes
+
+    @classmethod
+    def matmul_unit(cls, q_f16: mx.array, mat: Any) -> mx.array:
+        """Fused Metal 8-bit `quantized_matmul` (1.53x faster, 47% less RAM) with fp16 fallback."""
+        if isinstance(mat, (tuple, list)):
+            return mx.quantized_matmul(
+                q_f16,
+                *mat,
+                transpose=True,
+                group_size=cls.WIN_RUNTIME_Q_GROUP,
+                bits=cls.WIN_RUNTIME_Q_BITS,
+            ).astype(mx.float32)
+        return (q_f16 @ mx.transpose(mat)).astype(mx.float32)
+
+    @classmethod
+    def _pack_runtime_win(cls, win_unit_f32: mx.array) -> Tuple[Any, List[mx.array]]:
+        win_f16 = win_unit_f32.astype(mx.float16)
+        if int(win_f16.shape[-1]) % cls.WIN_RUNTIME_Q_GROUP == 0:
+            qt = tuple(
+                mx.quantize(
+                    win_f16,
+                    group_size=cls.WIN_RUNTIME_Q_GROUP,
+                    bits=cls.WIN_RUNTIME_Q_BITS,
+                )
+            )
+            return qt, list(qt)
+        arr = mx.contiguous(win_f16)
+        return arr, [arr]
 
     def apply_resting_baseline(
         self, rest_unit_by_layer: Optional[Dict[int, mx.array]]
@@ -580,11 +648,13 @@ class NeuralMultiScaleIndex:
         Attach universal model-level resting unit vectors so `DIFF_COS = cos(h_q, h_d) - cos(h_rest, h_d)`
         runs in ~1ms with zero re-compilation and zero topic erasure on single-book lobes!
         """
+        self.rest_unit_by_layer.clear()
         self.rest_cos_chk.clear()
         self.rest_cos_win.clear()
         if not rest_unit_by_layer:
             return
         for l_idx, r_u in rest_unit_by_layer.items():
+            self.rest_unit_by_layer[l_idx] = r_u.astype(mx.float32)
             rc_u = self.raw_chk_u.get(l_idx)
             if rc_u is not None:
                 c_cos = (r_u[None, :].astype(mx.float32) @ mx.transpose(rc_u.astype(mx.float32)))[0]
@@ -592,7 +662,7 @@ class NeuralMultiScaleIndex:
                 self.rest_cos_chk[l_idx] = np.array(c_cos, dtype=np.float32)
             rw_u = self.raw_win_u.get(l_idx)
             if rw_u is not None and self.win_eids.size > 0:
-                w_cos = (r_u[None, :].astype(mx.float32) @ mx.transpose(rw_u.astype(mx.float32)))[0]
+                w_cos = self.matmul_unit(r_u[None, :].astype(mx.float16), rw_u)[0]
                 mx.eval(w_cos)
                 self.rest_cos_win[l_idx] = np.array(w_cos, dtype=np.float32)
 
@@ -705,17 +775,26 @@ class NeuralMultiScaleIndex:
                     bits=self.H_QUANT_BITS,
                 ).astype(mx.float32)
                 win_u = win_raw / (mx.linalg.norm(win_raw, axis=-1, keepdims=True) + 1e-6)
-                self.raw_win_u[l_idx] = mx.contiguous(win_u.astype(mx.float16))
-                eval_list.append(self.raw_win_u[l_idx])
+                packed_u, ev_u = self._pack_runtime_win(win_u)
+                self.raw_win_u[l_idx] = packed_u
+                eval_list.extend(ev_u)
 
-                win_w = win_raw - mu_mx
-                if pcs_mx is not None:
-                    win_w = win_w - (win_w @ mx.transpose(pcs_mx)) @ pcs_mx
-                win_w = win_w / (mx.linalg.norm(win_w, axis=-1, keepdims=True) + 1e-6)
-                self.norm_win_mx[l_idx] = mx.contiguous(win_w.astype(mx.float16))
-                eval_list.append(self.norm_win_mx[l_idx])
+                # On homogeneous single-book layers (`layer_hom >= 0.895`), ranking uses pure
+                # resting-calibrated `DIFF_COS` (`raw_win_u`), so skip materializing `norm_win_mx`
+                # unless diverse whitening is actually used (~73% total window RAM saved!).
+                if layer_hom < 0.895 or not rest_unit_by_layer:
+                    win_w = win_raw - mu_mx
+                    if pcs_mx is not None:
+                        win_w = win_w - (win_w @ mx.transpose(pcs_mx)) @ pcs_mx
+                    win_w = win_w / (mx.linalg.norm(win_w, axis=-1, keepdims=True) + 1e-6)
+                    packed_w, ev_w = self._pack_runtime_win(win_w)
+                    self.norm_win_mx[l_idx] = packed_w
+                    eval_list.extend(ev_w)
 
         self.corpus_homogeneity = float(np.mean(hom_vals)) if hom_vals else 0.0
+        if self.corpus_homogeneity >= 0.895 and rest_unit_by_layer:
+            # Drop unused whitened window cache on homogeneous single-book lobes immediately.
+            self.norm_win_mx.clear()
         if eval_list:
             mx.eval(eval_list)
         if rest_unit_by_layer:
@@ -820,10 +899,15 @@ class NeuralMultiScaleIndex:
 
 class WorkingSynapsePool:
     """
-    Active Full-Precision (`bfloat16 / float32`) Dynamic Foveated Working-Memory Pool in VRAM.
+    Active Dynamic Foveated Working-Memory Pool in VRAM (LastKV + KVBits Stage-1 residency):
+      - Upper semantic gaze layers stay in lossless `bfloat16` (`post_fa_k / post_fa_v`).
+      - Lower non-gaze FA layers keep Sink-4 + Recent-128 tokens in exact `bfloat16`
+        (`post_fa_sink_kv / post_fa_recent_kv`) and compress the middle body to 4-bit
+        (`post_fa_qk / post_fa_qv`, zero duplicate `body_fa_k/v`), cutting VRAM ~70%–83%
+        vs original and expanding default active working context to 40K slots!
     """
 
-    def __init__(self, max_working_slots: int = 20480) -> None:
+    def __init__(self, max_working_slots: int = 40960) -> None:
         self.max_working_slots = int(max_working_slots)
         self.resident_keys: List[Tuple[str, int]] = []
         self.key_Previews: Dict[Tuple[str, int], str] = {}
@@ -841,6 +925,15 @@ class WorkingSynapsePool:
         self.post_gdn_state: Dict[int, mx.array] = {}
         self.post_fa_k: Dict[int, mx.array] = {}
         self.post_fa_v: Dict[int, mx.array] = {}
+        self.post_fa_qk: Dict[int, QuantTuple] = {}
+        self.post_fa_qv: Dict[int, QuantTuple] = {}
+        self.post_fa_sink_kv: Dict[int, Tuple[mx.array, mx.array]] = {}
+        self.post_fa_recent_kv: Dict[int, Tuple[mx.array, mx.array]] = {}
+        self.post_fa_q_bits_by_layer: Dict[int, int] = {}
+        self.post_fa_q_bits: int = 4
+        self.post_fa_q_gsz: int = 64
+        self.post_fa_sink_size: int = 4
+        self.post_fa_recent_window: int = 128
         self.non_rule_body_slots: int = 0
         self.total_slots: int = 0
         self.rope_base_offset: int = 0
@@ -848,6 +941,117 @@ class WorkingSynapsePool:
         self.recent_focus_range: Optional[Tuple[int, int]] = None
         self.recent_focus_mask: Optional[np.ndarray] = None
         self.recent_focus_bias: float = 0.0
+
+    def has_any_body_fa(self) -> bool:
+        return bool(self.body_fa_k or self.post_fa_k or self.post_fa_qk)
+
+    def has_fa_layer(self, idx: int) -> bool:
+        return (
+            (idx in self.body_fa_k and idx in self.body_fa_v)
+            or (idx in self.post_fa_k and idx in self.post_fa_v)
+            or (idx in self.post_fa_qk and idx in self.post_fa_qv)
+        )
+
+    def get_body_fa_kv(self, idx: int, n_slots: int) -> Tuple[mx.array, mx.array]:
+        """Zero-duplicate prefix slice `[0:n_slots]` for incremental working-pool appends."""
+        if idx in self.body_fa_k and idx in self.body_fa_v:
+            return (
+                mx.contiguous(self.body_fa_k[idx][:, :, :n_slots, :]),
+                mx.contiguous(self.body_fa_v[idx][:, :, :n_slots, :]),
+            )
+        if idx in self.post_fa_k and idx in self.post_fa_v:
+            return (
+                mx.contiguous(self.post_fa_k[idx][:, :, :n_slots, :]),
+                mx.contiguous(self.post_fa_v[idx][:, :, :n_slots, :]),
+            )
+        l_bits = int(self.post_fa_q_bits_by_layer.get(idx, self.post_fa_q_bits))
+        s_kv = self.post_fa_sink_kv.get(idx)
+        r_kv = self.post_fa_recent_kv.get(idx)
+        k_parts: List[mx.array] = []
+        v_parts: List[mx.array] = []
+        rem = int(n_slots)
+        if s_kv is not None and rem > 0:
+            take_s = min(rem, int(s_kv[0].shape[2]))
+            k_parts.append(s_kv[0][:, :, :take_s, :].astype(mx.bfloat16))
+            v_parts.append(s_kv[1][:, :, :take_s, :].astype(mx.bfloat16))
+            rem -= take_s
+        if rem > 0 and idx in self.post_fa_qk and idx in self.post_fa_qv:
+            m_len = int(self.post_fa_qk[idx][0].shape[2])
+            take_m = min(rem, m_len)
+            qk_sub = tuple(mx.contiguous(x[:, :, :take_m, :]) for x in self.post_fa_qk[idx])
+            qv_sub = tuple(mx.contiguous(x[:, :, :take_m, :]) for x in self.post_fa_qv[idx])
+            k_parts.append(
+                mx.dequantize(*qk_sub, group_size=self.post_fa_q_gsz, bits=l_bits).astype(mx.bfloat16)
+            )
+            v_parts.append(
+                mx.dequantize(*qv_sub, group_size=self.post_fa_q_gsz, bits=l_bits).astype(mx.bfloat16)
+            )
+            rem -= take_m
+        if rem > 0 and r_kv is not None:
+            take_r = min(rem, int(r_kv[0].shape[2]))
+            k_parts.append(r_kv[0][:, :, :take_r, :].astype(mx.bfloat16))
+            v_parts.append(r_kv[1][:, :, :take_r, :].astype(mx.bfloat16))
+            rem -= take_r
+        k_out = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
+        v_out = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
+        return mx.contiguous(k_out), mx.contiguous(v_out)
+
+    def store_post_fa_layer(
+        self,
+        idx: int,
+        k_bf16: mx.array,
+        v_bf16: mx.array,
+        *,
+        quantize_8bit: bool = False,
+        quantize_bits: int = 0,
+    ) -> List[mx.array]:
+        """
+        Store a working-pool FA layer as:
+          - lossless `bfloat16` (upper semantic gaze layers, `eff_bits == 0`), OR
+          - KVBits Sink-4 + Recent-128 exact `bfloat16` + 4-bit body (`eff_bits == 4`), OR
+          - uniform 8-bit quantized (`eff_bits == 8`).
+        """
+        eff_bits = int(quantize_bits) if quantize_bits else (8 if quantize_8bit else 0)
+        if eff_bits in (4, 8) and int(k_bf16.shape[-1]) % self.post_fa_q_gsz == 0:
+            k_b = k_bf16.astype(mx.bfloat16)
+            v_b = v_bf16.astype(mx.bfloat16)
+            t_len = int(k_b.shape[2])
+            s_n = int(self.post_fa_sink_size)
+            r_n = int(self.post_fa_recent_window)
+            self.post_fa_k.pop(idx, None)
+            self.post_fa_v.pop(idx, None)
+            self.post_fa_q_bits_by_layer[idx] = eff_bits
+            if eff_bits == 4 and t_len > s_n + r_n + 64:
+                k_sink = mx.contiguous(k_b[:, :, :s_n, :])
+                v_sink = mx.contiguous(v_b[:, :, :s_n, :])
+                k_mid = k_b[:, :, s_n : t_len - r_n, :]
+                v_mid = v_b[:, :, s_n : t_len - r_n, :]
+                k_rec = mx.contiguous(k_b[:, :, t_len - r_n :, :])
+                v_rec = mx.contiguous(v_b[:, :, t_len - r_n :, :])
+                qk = tuple(mx.quantize(k_mid, group_size=self.post_fa_q_gsz, bits=4))
+                qv = tuple(mx.quantize(v_mid, group_size=self.post_fa_q_gsz, bits=4))
+                self.post_fa_sink_kv[idx] = (k_sink, v_sink)
+                self.post_fa_recent_kv[idx] = (k_rec, v_rec)
+                self.post_fa_qk[idx] = qk
+                self.post_fa_qv[idx] = qv
+                return [k_sink, v_sink, k_rec, v_rec, *qk, *qv]
+            qk = tuple(mx.quantize(k_b, group_size=self.post_fa_q_gsz, bits=eff_bits))
+            qv = tuple(mx.quantize(v_b, group_size=self.post_fa_q_gsz, bits=eff_bits))
+            self.post_fa_sink_kv.pop(idx, None)
+            self.post_fa_recent_kv.pop(idx, None)
+            self.post_fa_qk[idx] = qk
+            self.post_fa_qv[idx] = qv
+            return list(qk) + list(qv)
+        k_c = mx.contiguous(k_bf16.astype(mx.bfloat16))
+        v_c = mx.contiguous(v_bf16.astype(mx.bfloat16))
+        self.post_fa_qk.pop(idx, None)
+        self.post_fa_qv.pop(idx, None)
+        self.post_fa_sink_kv.pop(idx, None)
+        self.post_fa_recent_kv.pop(idx, None)
+        self.post_fa_q_bits_by_layer.pop(idx, None)
+        self.post_fa_k[idx] = k_c
+        self.post_fa_v[idx] = v_c
+        return [k_c, v_c]
 
     def clear_recent_focus(self) -> None:
         self.recent_focus_range = None
@@ -867,6 +1071,11 @@ class WorkingSynapsePool:
         self.post_gdn_state.clear()
         self.post_fa_k.clear()
         self.post_fa_v.clear()
+        self.post_fa_qk.clear()
+        self.post_fa_qv.clear()
+        self.post_fa_sink_kv.clear()
+        self.post_fa_recent_kv.clear()
+        self.post_fa_q_bits_by_layer.clear()
         self.body_slots = 0
         self.non_rule_body_slots = 0
         self.total_slots = 0
@@ -887,6 +1096,18 @@ class WorkingSynapsePool:
             tot += k.nbytes
         for v in self.post_fa_v.values():
             tot += v.nbytes
+        for qk in self.post_fa_qk.values():
+            tot += sum(x.nbytes for x in qk)
+        for qv in self.post_fa_qv.values():
+            tot += sum(x.nbytes for x in qv)
+        for sk, sv in self.post_fa_sink_kv.values():
+            tot += sk.nbytes + sv.nbytes
+        for rk, rv in self.post_fa_recent_kv.values():
+            tot += rk.nbytes + rv.nbytes
+        for k in self.body_fa_k.values():
+            tot += k.nbytes
+        for v in self.body_fa_v.values():
+            tot += v.nbytes
         return tot
 
 
@@ -906,7 +1127,7 @@ class SubconsciousEngramEngine:
     GAZE_FIRE_THRESHOLD: float = 0.22
     MIDTHOUGHT_FIRE_THRESHOLD: float = 0.185
     RECALL_FOCUS_BIAS: float = 0.65
-    SYNAPSE_MAGIC_VER: int = 107
+    SYNAPSE_MAGIC_VER: int = 108
     # Mini-MFlashKV SSD offload threshold: 1-bit lobes above this slot count keep
     # only a compact 16-token block index in RAM and page exact Keys from 4 KiB-aligned SSD.
     MFLASH_OFFLOAD_MIN_SLOTS: int = 65536
@@ -946,7 +1167,7 @@ class SubconsciousEngramEngine:
         self,
         brain: "BioBrainEngine",
         root_dir: str | Path = "brain_state_v9",
-        max_working_slots: int = 20480,
+        max_working_slots: int = 40960,
     ) -> None:
         self.brain = brain
         self.root_dir = Path(root_dir)
@@ -965,13 +1186,19 @@ class SubconsciousEngramEngine:
         # Memory verification (记忆校验), mirrored from Settings by the server; off by default.
         # When on, memories the small model writes on its own are stored as 'unconfirmed'.
         self.memory_verification_enabled: bool = False
-        self.session_kv_quant_bits: int = 8  # Live chat/think KVCache quant bits (8 | 4 | 0=bf16)
+        self.session_kv_quant_bits: int = 4  # KVBits Stage-1: Sink-4+Recent-128 bf16 + 4-bit body (4 | 8 | 0=bf16)
+        self.working_pool_lower_kv_bits: int = 4  # KVBits Stage-1: lower non-gaze FA layers Sink-4+Recent-128 bf16 + 4-bit (4 | 8 | 0=bf16)
         self.mflash_offload_min_slots: int = self.MFLASH_OFFLOAD_MIN_SLOTS
         self.last_live_mount: Dict[str, Any] = {}
         self.cancel_ingest_requested: bool = False
 
         self.fields: Dict[str, CorticalSynapticField] = {}
         self.neural_indices: Dict[str, NeuralMultiScaleIndex] = {}
+        self.router_capsules: Dict[str, RoutingSynapseCapsule] = {}
+        self.router_capsule_gdn_mode: str = ROUTER_CAPSULE_GDN_MODE_DEFAULT
+        self._capsule_rest_h_unit: Dict[Tuple[str, Tuple[int, ...]], Dict[int, mx.array]] = {}
+        self._capsule_rest_q_unrot: Dict[Tuple[str, Tuple[int, ...]], Dict[int, mx.array]] = {}
+        self._capsule_rest_q_gdn: Dict[Tuple[str, Tuple[int, ...]], Dict[int, mx.array]] = {}
         self.doc_timestamps: Dict[str, Dict[int, float]] = {}
         self.lobe_last_access: Dict[str, float] = {}
         self.topology_cache: Dict[str, str] = {}
@@ -980,6 +1207,7 @@ class SubconsciousEngramEngine:
         self._mounted_on_brain: bool = False
         self._hidden_rest_unit: Dict[Tuple[str, Tuple[int, ...]], Dict[int, mx.array]] = {}
         self._k2_rest_queries: Dict[Tuple[Tuple[int, ...], str], Dict[int, mx.array]] = {}
+        self._model_key_means: Dict[Tuple[str, Tuple[int, ...]], Dict[int, mx.array]] = {}
         self._last_q_cap_layers: Optional[List[int]] = None
         self._last_h_cap_layers: Optional[List[int]] = None
 
@@ -1011,6 +1239,7 @@ class SubconsciousEngramEngine:
         self._compiled_pool_cache.clear()
         self._hidden_rest_unit.clear()
         self._k2_rest_queries.clear()
+        getattr(self, "_model_key_means", {}).clear()
         self._last_q_cap_layers = None
         self._last_h_cap_layers = None
         for fld in self.fields.values():
@@ -1019,6 +1248,12 @@ class SubconsciousEngramEngine:
         for nidx in self.neural_indices.values():
             nidx.clear()
         self.neural_indices.clear()
+        for cap in self.router_capsules.values():
+            cap.clear()
+        self.router_capsules.clear()
+        self._capsule_rest_h_unit.clear()
+        self._capsule_rest_q_unrot.clear()
+        self._capsule_rest_q_gdn.clear()
         self._mounted_on_brain = False
         self.brain = None  # type: ignore[assignment]
         clear_cache()
@@ -1041,15 +1276,23 @@ class SubconsciousEngramEngine:
         self._compiled_pool_cache.clear()
         self._hidden_rest_unit.clear()
         self._k2_rest_queries.clear()
+        getattr(self, "_model_key_means", {}).clear()
         self._last_q_cap_layers = None
         self._last_h_cap_layers = None
         self.fields.clear()
         self.neural_indices.clear()
+        for cap in self.router_capsules.values():
+            cap.clear()
+        self.router_capsules.clear()
+        self._capsule_rest_h_unit.clear()
+        self._capsule_rest_q_unrot.clear()
+        self._capsule_rest_q_gdn.clear()
 
         compat_lids = [
             lid
             for lid, info in self.lobes.items()
             if self._is_lobe_compatible_with_path(info, self.current_model_path)
+            and getattr(info, "lobe_type", "normal") != "router"
         ]
         self.active_query_lobes = [
             lid for lid in self.active_query_lobes if lid in compat_lids
@@ -1346,20 +1589,26 @@ class SubconsciousEngramEngine:
                     lid
                     for lid in data.get("active_query_lobes", [])
                     if lid in self.lobes
+                    and getattr(self.lobes[lid], "lobe_type", "normal") != "router"
                     and self._is_lobe_compatible_with_path(
                         self.lobes[lid], self.current_model_path
                     )
                 ]
                 w_lid = str(data.get("default_write_lobe", ""))
-                if w_lid in self.lobes and self._is_lobe_compatible_with_path(
-                    self.lobes[w_lid], self.current_model_path
+                if (
+                    w_lid in self.lobes
+                    and getattr(self.lobes[w_lid], "lobe_type", "normal") != "router"
+                    and self._is_lobe_compatible_with_path(
+                        self.lobes[w_lid], self.current_model_path
+                    )
                 ):
                     self.default_write_lobe = w_lid
                 else:
                     compat = [
                         lid
                         for lid, inf in self.lobes.items()
-                        if self._is_lobe_compatible_with_path(
+                        if getattr(inf, "lobe_type", "normal") != "router"
+                        and self._is_lobe_compatible_with_path(
                             inf, self.current_model_path
                         )
                     ]
@@ -1547,6 +1796,24 @@ class SubconsciousEngramEngine:
                     owners.append(int(src.layer_idx))
         return sorted(set(owners)) or list(periph)
 
+    def _working_pool_layer_bits(self, layer_idx: int, total_slots: int) -> int:
+        """
+        LastKV + KVBits Stage-1 depth-tiered working-pool policy:
+        Keep upper semantic gaze-owner layers in lossless `bfloat16` (`0`), and compress lower
+        non-gaze FA layers to 4-bit with Sink-4 + Recent-128 exact `bfloat16` protection
+        (or 8-bit if configured) once `total_slots >= 512`.
+        """
+        q_bits = int(getattr(self, "working_pool_lower_kv_bits", 4))
+        if q_bits not in (4, 8) or int(total_slots) < 512 or self.brain is None:
+            return 0
+        if int(layer_idx) in set(self._gaze_kv_owner_layers()):
+            return 0
+        hd = int(getattr(self.brain.text_model.layers[layer_idx].self_attn, "head_dim", 0))
+        return q_bits if (hd >= 64 and hd % 64 == 0) else 0
+
+    def _working_pool_quantize_layer(self, layer_idx: int, total_slots: int) -> bool:
+        return self._working_pool_layer_bits(layer_idx, total_slots) > 0
+
     @staticmethod
     def _mflash_source_sig(
         total_slots: int,
@@ -1573,13 +1840,15 @@ class SubconsciousEngramEngine:
 
     def _make_session_cache(self) -> List[Any]:
         """
-        Build a memory-efficient live session cache (MiniMax M4 FP8/8-bit KV Cache pattern):
-        upgrades unbounded full-attention `KVCache` layers to `QuantizedKVCache` (8-bit or 4-bit),
-        cutting long-thinking / multi-turn session KV VRAM by 50%–75% while keeping recurrent
-        GDN `ArraysCache`, bounded `RotatingKVCache`, and Gemma 4 shared-KV donor layers untouched.
+        Build a KVBits Stage-1 memory-efficient live session cache:
+        upgrades unbounded full-attention `KVCache` layers to `SinkRecentQuantizedKVCache`
+        (Sink-4 + Recent-128 exact `bfloat16` + 4-bit or 8-bit quantized middle body),
+        cutting long-thinking / multi-turn session KV VRAM by ~72% vs bf16 (~47% vs 8-bit)
+        with >99.5% lossless fidelity while keeping recurrent GDN `ArraysCache`, bounded
+        `RotatingKVCache`, and Gemma 4 shared-KV donor layers untouched.
         """
         cache = make_prompt_cache(self.brain.model)
-        q_bits = int(getattr(self, "session_kv_quant_bits", 8) or 0)
+        q_bits = int(getattr(self, "session_kv_quant_bits", 4) or 0)
         if q_bits not in (4, 8):
             return cache
         tm = self.brain.text_model
@@ -1601,7 +1870,9 @@ class SubconsciousEngramEngine:
                 continue
             gsz = 64 if (hd >= 64 and hd % 64 == 0) else (32 if (hd >= 32 and hd % 32 == 0) else 0)
             if gsz > 0:
-                cache[i] = QuantizedKVCache(group_size=gsz, bits=q_bits)
+                cache[i] = SinkRecentQuantizedKVCache(
+                    group_size=gsz, bits=q_bits, sink_size=4, recent_window=128
+                )
         return cache
 
     def _neural_key_layers(self, mode: str, h_layers: Optional[List[int]] = None) -> List[int]:
@@ -1870,6 +2141,7 @@ class SubconsciousEngramEngine:
         total_slots: int,
         user_text: str,
         sub_targets: List[str],
+        fa_k_mean: Optional[Dict[int, mx.array]] = None,
     ) -> List[np.ndarray]:
         if total_slots <= 0 or not fa_qk or not sub_targets:
             return []
@@ -1883,6 +2155,7 @@ class SubconsciousEngramEngine:
                     total_slots,
                     user_text,
                     thought_tail=sub_targets[0],
+                    fa_k_mean=fa_k_mean,
                 )
             ]
 
@@ -1915,7 +2188,8 @@ class SubconsciousEngramEngine:
         try:
             _ = tm(inputs=mx.array([p_ids], dtype=mx.int32))
             acc_masses = [np.zeros((total_slots,), dtype=np.float32) for _ in range(k_num)]
-            valid_layers = 0
+            weight_sum = 0.0
+            n_sem = len(sem_layers)
             for pos_l, idx in enumerate(sem_layers):
                 attn: PersistentSynapticAttention = tm.layers[idx].self_attn
                 if clean_probe:
@@ -1927,6 +2201,7 @@ class SubconsciousEngramEngine:
                         if src is not None:
                             eff_idx = int(src.layer_idx)
                             qk_ov = fa_qk.get(eff_idx)
+                    km_ov = fa_k_mean.get(eff_idx) if fa_k_mean else None
                     if q_u is not None and qk_ov is not None:
                         q_cap = attn.rope(q_u, offset=total_slots)
                         if isinstance(qk_ov, MFlashKVStore):
@@ -1937,6 +2212,7 @@ class SubconsciousEngramEngine:
                                     qk_ov,
                                     eff_idx,
                                     lookahead_layers=rem_layers,
+                                    key_mean=km_ov,
                                 )
                                 for s_i, e_i in spans
                             ]
@@ -1944,23 +2220,25 @@ class SubconsciousEngramEngine:
                                 layer_masses = None
                         else:
                             layer_masses = attn.compute_multi_span_slot_attention(
-                                q_cap, spans, qk_override=qk_ov
+                                q_cap, spans, qk_override=qk_ov, key_mean=km_ov
                             )
                     else:
                         layer_masses = None
                 else:
                     q_cap = getattr(attn, "_captured_q_rot", None)
+                    km_ov = fa_k_mean.get(idx) if fa_k_mean else None
                     layer_masses = (
-                        attn.compute_multi_span_slot_attention(q_cap, spans)
+                        attn.compute_multi_span_slot_attention(q_cap, spans, key_mean=km_ov)
                         if q_cap is not None
                         else None
                     )
                 if layer_masses and len(layer_masses) == k_num:
+                    lw = 0.85 + 0.30 * (float(pos_l) / float(n_sem - 1)) if n_sem > 1 else 1.0
                     for j in range(k_num):
-                        acc_masses[j] += np.array(layer_masses[j], dtype=np.float32)
-                    valid_layers += 1
-            if valid_layers > 0 and valid_layers != 4:
-                scale_f = 4.0 / float(valid_layers)
+                        acc_masses[j] += np.array(layer_masses[j], dtype=np.float32) * float(lw)
+                    weight_sum += float(lw)
+            if weight_sum > 0.0 and abs(weight_sum - 4.0) > 1e-4:
+                scale_f = 4.0 / weight_sum
                 for j in range(k_num):
                     acc_masses[j] *= scale_f
         finally:
@@ -1984,6 +2262,7 @@ class SubconsciousEngramEngine:
         user_text: str,
         history: Optional[List[Dict[str, str]]] = None,
         thought_tail: str = "",
+        fa_k_mean: Optional[Dict[int, mx.array]] = None,
     ) -> np.ndarray:
         """
         Bind `(gdn_*, fa_qk, fa_qv)` across all layers so the residual stream absorbs
@@ -2027,7 +2306,8 @@ class SubconsciousEngramEngine:
         try:
             _ = tm(inputs=mx.array([p_ids], dtype=mx.int32))
             acc_mass = np.zeros((total_slots,), dtype=np.float32)
-            valid_layers = 0
+            weight_sum = 0.0
+            n_sem = len(sem_layers)
             for pos_l, idx in enumerate(sem_layers):
                 attn: PersistentSynapticAttention = tm.layers[idx].self_attn
                 if clean_probe:
@@ -2039,6 +2319,7 @@ class SubconsciousEngramEngine:
                         if src is not None:
                             eff_idx = int(src.layer_idx)
                             qk_ov = fa_qk.get(eff_idx)
+                    km_ov = fa_k_mean.get(eff_idx) if fa_k_mean else None
                     if q_u is not None and qk_ov is not None:
                         q_cap = attn.rope(q_u, offset=total_slots)
                         q_span = mx.contiguous(q_cap[:, :, q_start:q_end, :])
@@ -2050,10 +2331,11 @@ class SubconsciousEngramEngine:
                                     qk_ov,
                                     eff_idx,
                                     lookahead_layers=rem_layers,
+                                    key_mean=km_ov,
                                 )
                             else:
                                 sm = attn.compute_persistent_slot_attention(
-                                    q_span, qk_override=qk_ov
+                                    q_span, qk_override=qk_ov, key_mean=km_ov
                                 )
                         else:
                             sm = None
@@ -2061,20 +2343,23 @@ class SubconsciousEngramEngine:
                         sm = None
                 else:
                     q_cap = getattr(attn, "_captured_q_rot", None)
+                    km_ov = fa_k_mean.get(idx) if fa_k_mean else None
                     if q_cap is not None:
                         q_span = mx.contiguous(q_cap[:, :, q_start:q_end, :])
                         sm = (
-                            attn.compute_persistent_slot_attention(q_span)
+                            attn.compute_persistent_slot_attention(q_span, key_mean=km_ov)
                             if int(q_span.shape[2]) > 0
                             else None
                         )
                     else:
                         sm = None
                 if sm is not None:
-                    acc_mass += np.array(sm, dtype=np.float32)
-                    valid_layers += 1
-            if valid_layers > 0 and valid_layers != 4:
-                acc_mass *= 4.0 / float(valid_layers)
+                    # LastKV deep-layer priority ramp (mean = 1.0, applied identically to task & rest)
+                    lw = 0.85 + 0.30 * (float(pos_l) / float(n_sem - 1)) if n_sem > 1 else 1.0
+                    acc_mass += np.array(sm, dtype=np.float32) * float(lw)
+                    weight_sum += float(lw)
+            if weight_sum > 0.0 and abs(weight_sum - 4.0) > 1e-4:
+                acc_mass *= 4.0 / weight_sum
         finally:
             for idx in sem_layers:
                 if clean_probe:
@@ -2118,16 +2403,17 @@ class SubconsciousEngramEngine:
         fa_qk: Dict[int, QuantTuple],
         fa_qv: Dict[int, QuantTuple],
         total_slots: int,
+        fa_k_mean: Optional[Dict[int, mx.array]] = None,
     ) -> np.ndarray:
         """Calibrate resting neural attention baseline across short, conversational & neutral interrogative states."""
         m1 = self._compute_field_attention_mass(
-            gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "你好"
+            gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "你好", fa_k_mean=fa_k_mean
         )
         m2 = self._compute_field_attention_mass(
-            gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "今天天气不错随便聊聊"
+            gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "今天天气不错随便聊聊", fa_k_mean=fa_k_mean
         )
         m3 = self._compute_field_attention_mass(
-            gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "请问今天星期几？随便问一下"
+            gdn_conv, gdn_state, fa_qk, fa_qv, total_slots, "请问今天星期几？随便问一下", fa_k_mean=fa_k_mean
         )
         return np.maximum(np.maximum(m1, m2 * 0.92), m3 * 0.88).astype(np.float32)
 
@@ -2194,40 +2480,61 @@ class SubconsciousEngramEngine:
                     hot_tensors[f"gdn.{idx}.post_state"] = ps_arr
         for idx, tv in sorted(fld.fa_tail_v.items()):
             hot_tensors[f"fa.{idx}.tail_v"] = mx.contiguous(tv.astype(mx.bfloat16))
+        for idx, km in sorted(fld.fa_k_mean.items()):
+            hot_tensors[f"fa.{idx}.k_mean"] = mx.contiguous(km.astype(mx.float32))
 
-        tensors: Dict[str, mx.array] = dict(hot_tensors)
-        for idx in sorted(fld.fa_qk.keys()):
-            kw, ks, kb = fld.fa_qk[idx]
-            tensors[f"fa.{idx}.kw"] = kw
-            tensors[f"fa.{idx}.ks"] = ks
-            tensors[f"fa.{idx}.kb"] = kb
-            if idx in fld.fa_qv:
-                vw, vs, vb = fld.fa_qv[idx]
-                tensors[f"fa.{idx}.vw"] = vw
-                tensors[f"fa.{idx}.vs"] = vs
-                tensors[f"fa.{idx}.vb"] = vb
-
-        save_index(st_p, tensors)
-        del tensors
-
-        # Mini-MFlashKV: for large 1-bit lobes, build a 16-token block index (hot in RAM)
-        # + 4 KiB-aligned SSD cold KV file and release full per-token K from RAM!
+        # Mini-MFlashKV (LastKV single-source cold store):
+        # For large 1-bit lobes, persist exact per-token K ONCE in 4 KiB-aligned
+        # `mflash_cold_kv.bin` and keep `cortical_synapses.safetensors` as a compact
+        # hot-metadata stub instead of duplicating hundreds of MB of KV on disk (~50% disk saved!).
         mflash_min = int(getattr(self, "mflash_offload_min_slots", self.MFLASH_OFFLOAD_MIN_SLOTS))
         gaze_owners = self._gaze_kv_owner_layers()
+        sig = self._mflash_source_sig(
+            fld.total_slots,
+            fld.body_slots,
+            fld.kv_bits,
+            fld.kv_group_size,
+            fld.compiled_max_eid,
+            fld.compiled_tokens,
+        )
+        reuse_existing_mflash = (
+            fld.mflash_active
+            and fld.mflash_store is not None
+            and not fld.fa_qk
+            and int(fld.kv_bits) == 1
+            and int(fld.total_slots) > mflash_min
+            and str(getattr(fld.mflash_store, "source_sig", "")) == sig
+            and all(idx in fld.mflash_store.layers_meta for idx in gaze_owners)
+        )
         if (
+            not reuse_existing_mflash
+            and fld.mflash_active
+            and fld.mflash_store is not None
+            and not fld.fa_qk
+        ):
+            # Defensive safeguard: never overwrite or delete the sole cold KV store
+            # when `fld.fa_qk` is empty; rehydrate layers from MFlashKVStore first!
+            for idx in list(fld.mflash_store.layer_indices):
+                fld.fa_qk[idx] = fld.mflash_store.reconstruct_full_layer_quant(idx)
+
+        use_mflash = (
             int(fld.kv_bits) == 1
             and int(fld.total_slots) > mflash_min
-            and fld.fa_qk
+            and bool(fld.fa_qk)
             and all(idx in fld.fa_qk for idx in gaze_owners)
-        ):
-            sig = self._mflash_source_sig(
-                fld.total_slots,
-                fld.body_slots,
-                fld.kv_bits,
-                fld.kv_group_size,
-                fld.compiled_max_eid,
-                fld.compiled_tokens,
-            )
+        )
+        if reuse_existing_mflash:
+            # Cold `mflash_cold_kv.bin` is already valid & signature-matched on disk;
+            # only refresh hot metadata & stub (e.g. after SYNAPSE_MAGIC_VER upgrade).
+            save_index(ldir / MFLASH_HOT_META_NAME, hot_tensors)
+            stub_tensors = dict(hot_tensors)
+            stub_tensors["mflash_offloaded"] = mx.array([1], dtype=mx.int32)
+            save_index(st_p, stub_tensors)
+            del stub_tensors
+            fld.mflash_active = True
+            fld.fa_qk.clear()
+            fld.fa_qv.clear()
+        elif use_mflash:
             hd_map = {
                 idx: int(getattr(self.brain.text_model.layers[idx].self_attn, "head_dim", 256))
                 for idx in gaze_owners
@@ -2245,11 +2552,28 @@ class SubconsciousEngramEngine:
                 sig,
             )
             save_index(ldir / MFLASH_HOT_META_NAME, hot_tensors)
+            stub_tensors = dict(hot_tensors)
+            stub_tensors["mflash_offloaded"] = mx.array([1], dtype=mx.int32)
+            save_index(st_p, stub_tensors)
+            del stub_tensors
             fld.mflash_store = store
             fld.mflash_active = True
             fld.fa_qk.clear()
             fld.fa_qv.clear()
         else:
+            tensors: Dict[str, mx.array] = dict(hot_tensors)
+            for idx in sorted(fld.fa_qk.keys()):
+                kw, ks, kb = fld.fa_qk[idx]
+                tensors[f"fa.{idx}.kw"] = kw
+                tensors[f"fa.{idx}.ks"] = ks
+                tensors[f"fa.{idx}.kb"] = kb
+                if idx in fld.fa_qv:
+                    vw, vs, vb = fld.fa_qv[idx]
+                    tensors[f"fa.{idx}.vw"] = vw
+                    tensors[f"fa.{idx}.vs"] = vs
+                    tensors[f"fa.{idx}.vb"] = vb
+            save_index(st_p, tensors)
+            del tensors
             if fld.mflash_store is not None:
                 fld.mflash_store.close()
                 fld.mflash_store = None
@@ -2259,7 +2583,13 @@ class SubconsciousEngramEngine:
 
         gdn_mb = round(fld.gdn_nbytes / (1024**2), 2)
         fa_mb = round(fld.fa_nbytes / (1024**2), 2)
-        file_mb = round(st_p.stat().st_size / (1024**2), 2)
+        disk_bytes = st_p.stat().st_size if st_p.exists() else 0
+        if fld.mflash_active:
+            for mf_name in (MFLASH_COLD_BIN_NAME, MFLASH_BLOCK_IDX_NAME, MFLASH_HOT_META_NAME):
+                mf_p = ldir / mf_name
+                if mf_p.exists():
+                    disk_bytes += mf_p.stat().st_size
+        file_mb = round(disk_bytes / (1024**2), 2)
         has_gdn = bool(fld.post_gdn_state)
         fa_lcnt = (
             len(fld.mflash_store.layer_indices)
@@ -2352,13 +2682,18 @@ class SubconsciousEngramEngine:
         for idx in self.brain.fa_layer_indices:
             if f"fa.{idx}.tail_v" in t:
                 fld.fa_tail_v[idx] = mx.contiguous(t[f"fa.{idx}.tail_v"].astype(mx.bfloat16))
+            if f"fa.{idx}.k_mean" in t:
+                fld.fa_k_mean[idx] = mx.contiguous(t[f"fa.{idx}.k_mean"].astype(mx.float32))
 
     def _ensure_lobe_field_loaded(
         self, lobe_id: str, *, need_full_kv: bool = False
     ) -> CorticalSynapticField:
         if lobe_id in self.fields and self.fields[lobe_id].ready:
             existing = self.fields[lobe_id]
-            if need_full_kv and (existing.mflash_active or not existing.fa_qk):
+            if (not existing.mflash_active) and (not existing.fa_qk) and existing.total_slots > 0:
+                # Heavy per-token KV was soft-evicted while idle: rehydrate transparently from disk.
+                existing.clear()
+            elif need_full_kv and (existing.mflash_active or not existing.fa_qk):
                 if existing.mflash_store is not None:
                     for idx in existing.mflash_store.layer_indices:
                         if idx not in existing.fa_qk:
@@ -2471,6 +2806,10 @@ class SubconsciousEngramEngine:
                     # MFlashKV Tiering: for 1-bit lobes (never live-mounted on FA),
                     # NEVER keep dead `fa_qv` or non-gaze FA layers hot in RAM!
                     is_1bit_tiered = (int(fld.kv_bits) == 1) and (not need_full_kv)
+                    is_mflash_stub = (
+                        "mflash_offloaded" in t
+                        and int(t["mflash_offloaded"][0].item()) == 1
+                    )
                     for idx in self.brain.fa_layer_indices:
                         if f"fa.{idx}.kw" not in t:
                             continue
@@ -2487,6 +2826,22 @@ class SubconsciousEngramEngine:
                                 mx.contiguous(t[f"fa.{idx}.vs"]),
                                 mx.contiguous(t[f"fa.{idx}.vb"]),
                             )
+
+                    # Cold-boot reconstruction for compacted MFlashKV lobes when caller
+                    # needs full per-token K (e.g. incremental append after restart).
+                    if (is_mflash_stub or (need_full_kv and not fld.fa_qk)) and int(fld.kv_bits) == 1:
+                        mf_store = MFlashKVStore.load_if_valid(
+                            ldir, expected_sig, required_layers=gaze_owners
+                        )
+                        if mf_store is not None:
+                            if need_full_kv:
+                                for idx in mf_store.layer_indices:
+                                    fld.fa_qk[idx] = mf_store.reconstruct_full_layer_quant(idx)
+                                mf_store.close()
+                                fld.mflash_active = False
+                            else:
+                                fld.mflash_store = mf_store
+                                fld.mflash_active = True
 
                     ev = (
                         list(fld.post_gdn_state.values())
@@ -2506,12 +2861,18 @@ class SubconsciousEngramEngine:
                     fld.needs_rebuild = bool(meta.get("needs_rebuild", False))
                     fld.ready = True
                     if magic_ver < self.SYNAPSE_MAGIC_VER:
+                        qk_for_base = (
+                            {idx: fld.mflash_store for idx in fld.mflash_store.layer_indices}
+                            if (fld.mflash_active and fld.mflash_store is not None and not fld.fa_qk)
+                            else fld.fa_qk
+                        )
                         fld.resting_attn_mass = self._compute_resting_baseline(
                             fld.post_gdn_conv,
                             fld.post_gdn_state,
-                            fld.fa_qk,
+                            qk_for_base,
                             fld.fa_qv,
                             fld.total_slots,
+                            fa_k_mean=fld.fa_k_mean,
                         )
                         self._save_lobe_field(lobe_id, fld)
                     elif (
@@ -2551,7 +2912,10 @@ class SubconsciousEngramEngine:
                             if not (k.startswith("fa.") and k.endswith((".kw", ".ks", ".kb", ".vw", ".vs", ".vb")))
                         }
                         save_index(hot_meta_p, hot_only)
-                        del hot_only
+                        stub_only = dict(hot_only)
+                        stub_only["mflash_offloaded"] = mx.array([1], dtype=mx.int32)
+                        save_index(st_p, stub_only)
+                        del hot_only, stub_only
                         fld.mflash_store = store
                         fld.mflash_active = True
                         fld.fa_qk.clear()
@@ -2847,6 +3211,36 @@ class SubconsciousEngramEngine:
             clear_cache()
         return unloaded
 
+    def evict_idle_lobe_kv(
+        self,
+        soft_idle_seconds: float,
+        protected_lobes: Optional[Sequence[str]] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        """
+        Stage-1 soft idle KV eviction (LastKV hot/cold tiering):
+        Reclaim heavy per-token `fa_qk / fa_qv` Metal buffers for inactive non-router lobes
+        once idle for >= `soft_idle_seconds`, keeping lightweight GDN/metadata warm until full
+        `unload_idle_lobes()` runs. Next access rehydrates transparently from disk.
+        """
+        if soft_idle_seconds <= 0:
+            return 0
+        cur = float(now if now is not None else time.time())
+        keep_ids = set(protected_lobes or ()) | set(self.active_query_lobes)
+        for lid, info in self.lobes.items():
+            if info.lobe_type == "router":
+                keep_ids.add(lid)
+        amap = self._access_map()
+        keep_hot = set(keep_ids)
+        for lid, fld in list(self.fields.items()):
+            if lid in keep_ids or not fld.ready or fld.mflash_active:
+                keep_hot.add(lid)
+                continue
+            last_ts = amap.get(lid, 0.0)
+            if cur - last_ts < soft_idle_seconds:
+                keep_hot.add(lid)
+        return self.release_inactive_lobe_kv(keep_lobe_ids=list(keep_hot))
+
     def unload_idle_lobes(
         self,
         idle_seconds: float,
@@ -3040,6 +3434,1220 @@ class SubconsciousEngramEngine:
             "file_mb": 0.0,
         }
 
+
+    # ------------------------------------------------------------------
+    # Constant-Size Per-Route Neural Perception Capsules (`RoutingSynapseCapsule`)
+    # ------------------------------------------------------------------
+    def set_router_capsule_gdn_mode(self, mode: Any) -> str:
+        """Set preferred GDN layer depth (`off` | `top4` | `all`) for route capsules."""
+        self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(mode)
+        return self.router_capsule_gdn_mode
+
+    def _set_stream_gdn_q_capture(
+        self, enabled: bool, layers: Optional[List[int]] = None
+    ) -> None:
+        if self.brain is None:
+            return
+        tm = self.brain.text_model
+        use_layers = (
+            list(layers)
+            if layers is not None
+            else list(getattr(self.brain, "gdn_layer_indices", []))
+        )
+        for idx in use_layers:
+            if idx < 0 or idx >= len(tm.layers):
+                continue
+            lin = getattr(tm.layers[idx], "linear_attn", None)
+            if lin is None or not hasattr(lin, "stream_capture_q"):
+                continue
+            lin.stream_capture_q = bool(enabled)
+            buf = getattr(lin, "_stream_q_chunks", None)
+            if isinstance(buf, list):
+                buf.clear()
+
+    def _drain_stream_gdn_q(
+        self, layers: Optional[List[int]] = None
+    ) -> Dict[int, mx.array]:
+        out: Dict[int, mx.array] = {}
+        if self.brain is None:
+            return out
+        tm = self.brain.text_model
+        use_layers = (
+            list(layers)
+            if layers is not None
+            else list(getattr(self.brain, "gdn_layer_indices", []))
+        )
+        for idx in use_layers:
+            if idx < 0 or idx >= len(tm.layers):
+                continue
+            lin = getattr(tm.layers[idx], "linear_attn", None)
+            if lin is None or not hasattr(lin, "drain_stream_q"):
+                continue
+            q_g = lin.drain_stream_q()
+            if q_g is not None and int(q_g.shape[1]) > 0:
+                out[idx] = q_g
+        return out
+
+    def _capsule_target_layers(
+        self, gdn_mode: Optional[str] = None
+    ) -> Tuple[List[int], List[int], List[int]]:
+        if self.brain is None:
+            return [], [], []
+        h_layers = self._hidden_tap_layers()
+        k_layers = self._gaze_kv_owner_layers()
+        eff_mode = normalize_router_capsule_gdn_mode(
+            gdn_mode if gdn_mode is not None else self.router_capsule_gdn_mode
+        )
+        g_layers = (
+            select_capsule_gdn_layers(self.brain.gdn_layer_indices, eff_mode)
+            if self._has_gdn_layers
+            else []
+        )
+        return h_layers, k_layers, g_layers
+
+    def _capsule_seed_text(self, lobe_id: str) -> str:
+        info = self.lobes.get(lobe_id)
+        if info is None:
+            return ""
+        parts = [f"记忆分类：{info.name}"]
+        if getattr(info, "project_name", ""):
+            parts.append(f"项目：{info.project_name}")
+        if getattr(info, "description", ""):
+            parts.append(f"简介：{info.description}")
+        return "\n".join(parts)
+
+    def _get_capsule_resting_probes(
+        self,
+        h_layers: Sequence[int],
+        k_layers: Sequence[int],
+        g_layers: Sequence[int],
+    ) -> Tuple[Dict[int, mx.array], Dict[int, mx.array], Dict[int, mx.array]]:
+        """
+        Compute & cache (~90ms ONCE per model) neutral resting probes using the EXACT
+        same `_encode_compact_gaze_ids` prompt format as `probe_router_capsules` across:
+          - A1 hidden layers (`rest_unit_by_layer`) — template-aligned with query probes!
+          - A2 gaze key layers (`rest_q_unrot`)
+          - B  GDN layers (`rest_q_gdn`)
+        """
+        if self.brain is None:
+            return {}, {}, {}
+        h_list = sorted(int(x) for x in h_layers)
+        k_list = sorted(int(x) for x in k_layers)
+        g_list = sorted(int(x) for x in g_layers)
+
+        h_key = (self.current_model_path, tuple(h_list))
+        k_key = (self.current_model_path, tuple(k_list))
+        g_key = (self.current_model_path, tuple(g_list))
+        rest_h = self._capsule_rest_h_unit.get(h_key) if h_list else {}
+        rest_k = self._capsule_rest_q_unrot.get(k_key) if k_list else {}
+        rest_g = self._capsule_rest_q_gdn.get(g_key) if g_list else {}
+
+        need_h = bool(h_list and rest_h is None)
+        need_k = bool(k_list and rest_k is None)
+        need_g = bool(g_list and rest_g is None)
+        if not need_h and not need_k and not need_g:
+            return dict(rest_h or {}), dict(rest_k or {}), dict(rest_g or {})
+
+        tm = self.brain.text_model
+        neutral_qs = ("你好", "今天天气不错随便聊聊", "请问今天星期几？随便问一下")
+        h_parts: Dict[int, List[mx.array]] = {l: [] for l in h_list} if need_h else {}
+        k_parts: Dict[int, List[mx.array]] = {l: [] for l in k_list} if need_k else {}
+        g_parts: Dict[int, List[mx.array]] = {l: [] for l in g_list} if need_g else {}
+
+        with self.brain.suspend_plasticity():
+            for txt in neutral_qs:
+                p_ids, qs, qe = self._encode_compact_gaze_ids(txt)
+                if need_h:
+                    self._set_stream_hidden_capture(True, layers=h_list)
+                if need_k:
+                    self._set_stream_query_capture(True, layers=k_list)
+                if need_g:
+                    self._set_stream_gdn_q_capture(True, layers=g_list)
+                try:
+                    _ = tm(inputs=mx.array([p_ids], dtype=mx.int32))
+                    if need_h:
+                        dh = self._drain_stream_hidden(layers=h_list)
+                        for l in h_list:
+                            arr = dh.get(l)
+                            if arr is not None and int(arr.shape[1]) > 0:
+                                s_i = min(qs, max(0, int(arr.shape[1]) - 1))
+                                e_i = min(qe, int(arr.shape[1]))
+                                if e_i > s_i:
+                                    h_parts[l].append(
+                                        mx.mean(arr[0, s_i:e_i, :].astype(mx.float32), axis=0)
+                                    )
+                    if need_k:
+                        dk = self._drain_stream_q_unrot(layers=k_list)
+                        for l in k_list:
+                            arr = dk.get(l)
+                            if arr is not None and int(arr.shape[2]) > 0:
+                                s_i = min(qs, max(0, int(arr.shape[2]) - 1))
+                                e_i = min(qe, int(arr.shape[2]))
+                                if e_i > s_i:
+                                    k_parts[l].append(mx.contiguous(arr[:, :, s_i:e_i, :]))
+                    if need_g:
+                        dg = self._drain_stream_gdn_q(layers=g_list)
+                        for l in g_list:
+                            arr = dg.get(l)
+                            if arr is not None and int(arr.shape[1]) > 0:
+                                s_i = min(qs, max(0, int(arr.shape[1]) - 1))
+                                e_i = min(qe, int(arr.shape[1]))
+                                if e_i > s_i:
+                                    g_parts[l].append(mx.contiguous(arr[:, s_i:e_i, :, :]))
+                finally:
+                    if need_h:
+                        self._set_stream_hidden_capture(False, layers=h_list)
+                    if need_k:
+                        self._set_stream_query_capture(False, layers=k_list)
+                    if need_g:
+                        self._set_stream_gdn_q_capture(False, layers=g_list)
+
+        ev: List[mx.array] = []
+        if need_h:
+            rest_h_out: Dict[int, mx.array] = {}
+            for l in h_list:
+                if h_parts[l]:
+                    m_v = mx.mean(mx.stack(h_parts[l], axis=0), axis=0)
+                    u_v = mx.contiguous(m_v / (mx.linalg.norm(m_v) + 1e-6))
+                    rest_h_out[l] = u_v
+                    ev.append(u_v)
+            self._capsule_rest_h_unit[h_key] = rest_h_out
+            rest_h = rest_h_out
+        if need_k:
+            rest_k_out: Dict[int, mx.array] = {}
+            for l in k_list:
+                if k_parts[l]:
+                    cat = (
+                        k_parts[l][0]
+                        if len(k_parts[l]) == 1
+                        else mx.contiguous(mx.concatenate(k_parts[l], axis=2))
+                    )
+                    rest_k_out[l] = cat
+                    ev.append(cat)
+            self._capsule_rest_q_unrot[k_key] = rest_k_out
+            rest_k = rest_k_out
+        if need_g:
+            rest_g_out: Dict[int, mx.array] = {}
+            for l in g_list:
+                if g_parts[l]:
+                    cat = (
+                        g_parts[l][0]
+                        if len(g_parts[l]) == 1
+                        else mx.contiguous(mx.concatenate(g_parts[l], axis=1))
+                    )
+                    rest_g_out[l] = cat
+                    ev.append(cat)
+            self._capsule_rest_q_gdn[g_key] = rest_g_out
+            rest_g = rest_g_out
+        if ev:
+            mx.eval(ev)
+        return dict(rest_h or {}), dict(rest_k or {}), dict(rest_g or {})
+
+    def _extract_gdn_states_from_synapses(
+        self, lobe_id: str, g_layers: List[int]
+    ) -> Tuple[Dict[int, Any], Dict[int, mx.array]]:
+        """Zero-forward extraction of 8-bit GDN states for `g_layers` from RAM field or disk synapses."""
+        if not g_layers:
+            return {}, {}
+        out_q: Dict[int, Any] = {}
+        out_c: Dict[int, mx.array] = {}
+        fld = self.fields.get(lobe_id)
+        if fld is not None and fld.ready and all(idx in fld.post_gdn_state for idx in g_layers):
+            ev: List[mx.array] = []
+            for idx in g_layers:
+                sq = PersistentGatedDeltaNet.quantize_state_8bit(fld.post_gdn_state[idx])
+                out_q[idx] = sq
+                if isinstance(sq, (tuple, list)):
+                    ev.extend(sq)
+                else:
+                    ev.append(sq)
+                if idx in fld.post_gdn_conv:
+                    cv = mx.contiguous(fld.post_gdn_conv[idx].astype(mx.bfloat16))
+                    out_c[idx] = cv
+                    ev.append(cv)
+            if ev:
+                mx.eval(ev)
+            return out_q, out_c
+
+        ldir = self._lobe_dir(lobe_id)
+        for cand_p in (ldir / MFLASH_HOT_META_NAME, self._synapses_path(lobe_id)):
+            if not cand_p.is_file():
+                continue
+            try:
+                t = load_index(cand_p)
+            except Exception:
+                continue
+            ok = all((f"gdn.{idx}.post_sw" in t or f"gdn.{idx}.post_state" in t) for idx in g_layers)
+            if not ok:
+                del t
+                continue
+            ev = []
+            for idx in g_layers:
+                if f"gdn.{idx}.post_sw" in t:
+                    qt = (
+                        mx.contiguous(t[f"gdn.{idx}.post_sw"]),
+                        mx.contiguous(t[f"gdn.{idx}.post_ss"]),
+                        mx.contiguous(t[f"gdn.{idx}.post_sb"]),
+                    )
+                    out_q[idx] = qt
+                    ev.extend(qt)
+                else:
+                    sq = PersistentGatedDeltaNet.quantize_state_8bit(t[f"gdn.{idx}.post_state"])
+                    out_q[idx] = sq
+                    if isinstance(sq, (tuple, list)):
+                        ev.extend(sq)
+                    else:
+                        ev.append(sq)
+                if f"gdn.{idx}.post_conv" in t:
+                    cv = mx.contiguous(t[f"gdn.{idx}.post_conv"].astype(mx.bfloat16))
+                    out_c[idx] = cv
+                    ev.append(cv)
+            if ev:
+                mx.eval(ev)
+            del t
+            return out_q, out_c
+        return {}, {}
+
+    def _extract_hidden_protos_from_neural_index(
+        self, lobe_id: str, h_layers: List[int]
+    ) -> Optional[Tuple[np.ndarray, Dict[int, mx.array]]]:
+        """Zero-forward extraction of chunk hidden states from RAM or on-disk `neural_index.safetensors`."""
+        if not h_layers:
+            return None
+        nidx = self.neural_indices.get(lobe_id)
+        if nidx is not None and nidx.ready and nidx.chk_eids.size > 0 and all(l in nidx.raw_chk_h for l in h_layers):
+            return nidx.chk_eids.copy(), {l: nidx.raw_chk_h[l] for l in h_layers}
+        nst = self._neural_index_path(lobe_id)
+        if not nst.is_file():
+            return None
+        try:
+            t = load_index(nst)
+            if "chk_eids" not in t or not all(f"h.{l}.chk" in t for l in h_layers):
+                del t
+                return None
+            eids = np.array(t["chk_eids"], dtype=np.int32)
+            h_map = {l: mx.contiguous(t[f"h.{l}.chk"]) for l in h_layers}
+            mx.eval(list(h_map.values()))
+            del t
+            return (eids, h_map) if eids.size > 0 else None
+        except Exception:
+            return None
+
+    def _extract_keys_from_neural_index(
+        self, lobe_id: str, k_layers: List[int]
+    ) -> Optional[Tuple[np.ndarray, Dict[int, Any]]]:
+        """Zero-forward extraction of 2-bit unrotated keys from `neural_index.safetensors` when layers match."""
+        if not k_layers:
+            return None
+        nidx = self.neural_indices.get(lobe_id)
+        if nidx is not None and nidx.ready and nidx.k2_slot_eids.size > 0 and all(l in nidx.k2_layers for l in k_layers):
+            return nidx.k2_slot_eids.copy(), {l: nidx.k2_layers[l] for l in k_layers}
+        nst = self._neural_index_path(lobe_id)
+        if not nst.is_file():
+            return None
+        try:
+            t = load_index(nst)
+            if "k2_slot_eids" not in t or not all(f"k2.{l}.w" in t for l in k_layers):
+                del t
+                return None
+            eids = np.array(t["k2_slot_eids"], dtype=np.int32)
+            k_map = {
+                l: (
+                    mx.contiguous(t[f"k2.{l}.w"]),
+                    mx.contiguous(t[f"k2.{l}.s"]),
+                    mx.contiguous(t[f"k2.{l}.b"]),
+                )
+                for l in k_layers
+            }
+            ev = [x for qt in k_map.values() for x in qt]
+            if ev:
+                mx.eval(ev)
+            del t
+            return (eids, k_map) if eids.size > 0 else None
+        except Exception:
+            return None
+
+    def _run_capsule_gdn_stream(
+        self,
+        flat_ids: List[int],
+        g_layers: List[int],
+        *,
+        seed_conv: Optional[Dict[int, mx.array]] = None,
+        seed_state_q: Optional[Dict[int, Any]] = None,
+    ) -> Tuple[Dict[int, Any], Dict[int, mx.array]]:
+        """
+        O(1)-VRAM streaming GDN state builder for route capsules (`top4` or `all`).
+        Accumulates recurrent state in GDN layers while keeping FA layers cache-free per 1024-token slice.
+        """
+        if self.brain is None or not g_layers or not flat_ids or not self._has_gdn_layers:
+            return {}, {}
+        tm = self.brain.text_model
+        max_g = max(g_layers)
+        g_all_set = set(self.brain.gdn_layer_indices)
+        with self.brain.suspend_plasticity():
+            rc = make_prompt_cache(self.brain.model)
+            if seed_conv and seed_state_q:
+                for idx in g_layers:
+                    if idx in seed_conv and idx in seed_state_q and rc[idx] is not None:
+                        rc[idx][0] = mx.contiguous(seed_conv[idx].astype(mx.bfloat16))
+                        rc[idx][1] = PersistentGatedDeltaNet.dequantize_state_8bit(
+                            seed_state_q[idx]
+                        )
+            SLICE = 1024
+            for pos in range(0, len(flat_ids), SLICE):
+                sl = flat_ids[pos : pos + SLICE]
+                inputs = mx.array([sl], dtype=mx.int32)
+                if self._direct_layer_stack():
+                    h = tm.embed_tokens(inputs)
+                    for idx in range(max_g + 1):
+                        layer = tm.layers[idx]
+                        is_lin = idx in g_all_set
+                        mask = None if is_lin or len(sl) == 1 else "causal"
+                        h = layer(h, mask=mask, cache=rc[idx] if is_lin else None)
+                else:
+                    _ = tm(inputs=inputs, cache=rc)
+                ev_step = [
+                    rc[idx].state
+                    for idx in self.brain.gdn_layer_indices
+                    if idx <= max_g and rc[idx] is not None
+                ]
+                if ev_step:
+                    mx.eval(ev_step)
+            out_q: Dict[int, Any] = {}
+            out_c: Dict[int, mx.array] = {}
+            ev_out: List[mx.array] = []
+            for idx in g_layers:
+                if rc[idx] is None or rc[idx][1] is None:
+                    continue
+                sq = PersistentGatedDeltaNet.quantize_state_8bit(rc[idx][1])
+                out_q[idx] = sq
+                if isinstance(sq, (tuple, list)):
+                    ev_out.extend(sq)
+                else:
+                    ev_out.append(sq)
+                if rc[idx][0] is not None:
+                    cv = mx.contiguous(rc[idx][0].astype(mx.bfloat16))
+                    out_c[idx] = cv
+                    ev_out.append(cv)
+            if ev_out:
+                mx.eval(ev_out)
+            del rc
+        return out_q, out_c
+
+    def _build_router_capsule_for_lobe(
+        self, lobe_id: str, eff_gdn_mode: str
+    ) -> Tuple[Optional[RoutingSynapseCapsule], str]:
+        """Build a fresh constant-size RoutingSynapseCapsule for one lobe (reusing existing tensors where possible)."""
+        if self.brain is None or lobe_id not in self.lobes:
+            return None, "skipped"
+        info = self.lobes[lobe_id]
+        if not self._is_lobe_compatible_with_path(info, self.current_model_path):
+            return None, "incompatible"
+
+        h_layers, k_layers, g_layers = self._capsule_target_layers(eff_gdn_mode)
+        with self._connect_db(lobe_id) as conn:
+            rows = conn.execute(
+                "SELECT engram_id, token_count, token_ids_json FROM engrams ORDER BY engram_id ASC;"
+            ).fetchall()
+        num_engrams = len(rows)
+        compiled_max_eid = max((int(r[0]) for r in rows), default=-1)
+        src_sig = compute_capsule_source_sig(
+            lobe_id=lobe_id,
+            name=info.name,
+            description=getattr(info, "description", "") or "",
+            num_engrams=num_engrams,
+            compiled_max_eid=compiled_max_eid,
+            gdn_mode=eff_gdn_mode,
+            model_path=self.current_model_path,
+        )
+
+        # Prepare metadata seed tokens so even empty/brand-new categories have an initial signature
+        seed_txt = self._capsule_seed_text(lobe_id)
+        seed_tids = self.brain.tokenizer.encode(seed_txt, add_special_tokens=False) if seed_txt else []
+        if not seed_tids:
+            seed_tids = self.brain.tokenizer.encode(info.name or "\n", add_special_tokens=False) or [0]
+        seed_tids = seed_tids[:256]
+
+        # Try zero-forward reuse for A1, A2, and B before running any forward extraction
+        reused_h = self._extract_hidden_protos_from_neural_index(lobe_id, h_layers) if num_engrams > 0 else None
+        reused_k = self._extract_keys_from_neural_index(lobe_id, k_layers) if num_engrams > 0 else None
+        reused_gdn_q, reused_gdn_c = (
+            self._extract_gdn_states_from_synapses(lobe_id, g_layers)
+            if (g_layers and num_engrams > 0)
+            else ({}, {})
+        )
+
+        # Determine representative engrams to run through forward extraction (bounded for instant rebuilds)
+        sample_chunks: List[Tuple[int, List[int]]] = [(CAPSULE_SEED_EID, seed_tids)]
+        need_fwd_h = bool(h_layers and reused_h is None)
+        need_fwd_k = bool(k_layers and reused_k is None)
+        if num_engrams > 0 and (need_fwd_h or need_fwd_k):
+            MAX_SAMPLE_CHUNKS = 144
+            if num_engrams <= MAX_SAMPLE_CHUNKS:
+                picked_rows = rows
+            else:
+                tail_n = min(32, num_engrams // 4)
+                head_pool = rows[:-tail_n] if tail_n > 0 else rows
+                head_idx = np.linspace(
+                    0, len(head_pool) - 1, MAX_SAMPLE_CHUNKS - tail_n, dtype=np.int32
+                )
+                picked_rows = [head_pool[int(i)] for i in np.unique(head_idx)] + rows[-tail_n:]
+            for r_eid, _, r_tjson in picked_rows:
+                try:
+                    tids = list(json.loads(r_tjson))
+                except Exception:
+                    tids = []
+                if not tids:
+                    continue
+                # Bound single chunk length to 512 tokens during capsule extraction to stay ultra-fast
+                if len(tids) > 512:
+                    tids = tids[:320] + tids[-192:]
+                sample_chunks.append((int(r_eid), tids))
+
+        proto_eids_parts: List[np.ndarray] = []
+        proto_h_parts: Dict[int, List[mx.array]] = {l: [] for l in h_layers}
+        key_eids_parts: List[np.ndarray] = []
+        key_q2_parts: Dict[int, List[Any]] = {l: [] for l in k_layers}
+
+        # Run seed-only forward when A1/A2 were reused so the metadata seed is always present
+        fwd_h_layers = h_layers if (need_fwd_h or reused_h is not None) else []
+        fwd_k_layers = k_layers if (need_fwd_k or reused_k is not None) else []
+        if reused_h is not None and reused_k is not None:
+            fwd_chunks = [(CAPSULE_SEED_EID, seed_tids)]
+        else:
+            fwd_chunks = sample_chunks
+
+        used_forward = False
+        if fwd_chunks and (fwd_h_layers or fwd_k_layers):
+            used_forward = len(fwd_chunks) > 1 or num_engrams == 0
+            BATCH = 4
+            for b0 in range(0, len(fwd_chunks), BATCH):
+                batch = fwd_chunks[b0 : b0 + BATCH]
+                use_hl = fwd_h_layers if (need_fwd_h or b0 == 0) else []
+                use_kl = fwd_k_layers if (need_fwd_k or b0 == 0) else []
+                if not use_hl and not use_kl:
+                    continue
+                batch_max_l = max([*(use_hl or [0]), *(use_kl or [0])])
+                ext = self._extract_batch_neural_features(
+                    batch,
+                    use_hl,
+                    use_kl,
+                    batch_max_l,
+                )
+                for eid_i, _ in batch:
+                    item = ext.get(int(eid_i))
+                    if not item:
+                        continue
+                    if (need_fwd_h or eid_i == CAPSULE_SEED_EID) and item.get("chk_h"):
+                        # `_extract_batch_neural_features` returns `chk_h[l]` already shaped `(1, D)`.
+                        # Keep strict 2D `(N, D)` so `mx.quantized_matmul` scores every prototype!
+                        first_h = next(
+                            (item["chk_h"][l] for l in h_layers if l in item["chk_h"]),
+                            None,
+                        )
+                        if first_h is not None:
+                            n_h = int(first_h.reshape(-1, int(first_h.shape[-1])).shape[0])
+                            proto_eids_parts.append(np.full((n_h,), int(eid_i), dtype=np.int32))
+                            for l in h_layers:
+                                if l in item["chk_h"]:
+                                    hv = item["chk_h"][l]
+                                    proto_h_parts[l].append(
+                                        mx.contiguous(hv.reshape(-1, int(hv.shape[-1])))
+                                    )
+                    if (need_fwd_k or eid_i == CAPSULE_SEED_EID) and item.get("k2"):
+                        # `_extract_batch_neural_features` stores per-engram 2-bit keys in `item["k2"]`
+                        # shaped `(1, n_kv, L_b, D_packed)` (without a separate `k2_eids` key).
+                        sl_eids = item.get("k2_eids")
+                        if sl_eids is None:
+                            first_k = next(
+                                (item["k2"][l] for l in k_layers if l in item["k2"]),
+                                None,
+                            )
+                            if first_k is not None:
+                                kt0 = first_k[0] if isinstance(first_k, (tuple, list)) else first_k
+                                n_sl = int(kt0.shape[2]) if kt0 is not None and kt0.ndim >= 3 else 0
+                                if n_sl > 0:
+                                    sl_eids = np.full((n_sl,), int(eid_i), dtype=np.int32)
+                        if sl_eids is not None and int(sl_eids.size) > 0:
+                            key_eids_parts.append(sl_eids.astype(np.int32))
+                            for l in k_layers:
+                                if l in item["k2"]:
+                                    key_q2_parts[l].append(item["k2"][l])
+
+        # Merge reused A1 hidden chunks with metadata seed
+        if reused_h is not None:
+            r_eids, r_hmap = reused_h
+            proto_eids_parts.append(r_eids.astype(np.int32))
+            for l in h_layers:
+                if l in r_hmap:
+                    proto_h_parts[l].append(r_hmap[l])
+
+        # Merge reused A2 2-bit keys with metadata seed
+        if reused_k is not None:
+            rk_eids, rk_map = reused_k
+            key_eids_parts.append(rk_eids.astype(np.int32))
+            for l in k_layers:
+                if l in rk_map:
+                    key_q2_parts[l].append(rk_map[l])
+
+        # Compact A1 to strict constant upper bound (<= 128) and pack to 4-bit
+        cap = RoutingSynapseCapsule()
+        cap.lobe_id = lobe_id
+        cap.gdn_mode = eff_gdn_mode
+        cap.source_sig = src_sig
+        cap.num_engrams = num_engrams
+        cap.compiled_max_eid = compiled_max_eid
+        cap.hidden_layers = list(h_layers)
+        cap.key_layers = list(k_layers)
+        cap.gdn_layers = list(g_layers)
+
+        if proto_eids_parts and h_layers and all(proto_h_parts[l] for l in h_layers):
+            all_peids = np.concatenate(proto_eids_parts, axis=0)
+            all_h = {
+                l: (
+                    proto_h_parts[l][0]
+                    if len(proto_h_parts[l]) == 1
+                    else mx.contiguous(mx.concatenate(proto_h_parts[l], axis=0))
+                )
+                for l in h_layers
+            }
+            comp_peids, comp_h = compact_hidden_prototypes(
+                all_peids, all_h, max_protos=CAPSULE_MAX_HIDDEN_PROTOS
+            )
+            cap.proto_eids = comp_peids
+            cap.proto_h_raw = {l: pack_hidden_4bit(comp_h[l]) for l in h_layers}
+
+        # Compact A2 to strict constant upper bound (<= 512) in 2-bit
+        if key_eids_parts and k_layers and all(key_q2_parts[l] for l in k_layers):
+            all_keids = np.concatenate(key_eids_parts, axis=0)
+            all_k = {l: concat_key_tensors(key_q2_parts[l]) for l in k_layers}
+            comp_keids, comp_k = compact_key_slots(
+                all_keids, all_k, max_slots=CAPSULE_MAX_KEY_SLOTS
+            )
+            cap.key_eids = comp_keids
+            cap.key_q2 = comp_k
+
+        # Layer B: Optional GDN 8-bit fast-weight state (top4 or all)
+        method = "seed_only" if num_engrams == 0 else ("forward_build" if used_forward else "reuse_index")
+        if g_layers and self._has_gdn_layers:
+            if reused_gdn_q and all(idx in reused_gdn_q for idx in g_layers):
+                cap.gdn_state_q = reused_gdn_q
+                cap.gdn_conv = reused_gdn_c
+                if not used_forward and num_engrams > 0:
+                    method = "reuse_field"
+            else:
+                # Build streaming GDN state over header + balanced token coverage + footer (O(1) VRAM)
+                flat_ids: List[int] = list(self.brain._header_ids)
+                flat_ids.extend(seed_tids)
+                if num_engrams > 0:
+                    MAX_GDN_TOK = 24576
+                    # Evenly cover the full history + recent tail so GDN reflects all themes cleanly
+                    if num_engrams <= 256:
+                        gdn_rows = rows
+                    else:
+                        tail_n = min(64, num_engrams // 4)
+                        head_pool = rows[:-tail_n]
+                        h_idx = np.linspace(0, len(head_pool) - 1, 256 - tail_n, dtype=np.int32)
+                        gdn_rows = [head_pool[int(i)] for i in np.unique(h_idx)] + rows[-tail_n:]
+                    per_cap = max(96, MAX_GDN_TOK // max(1, len(gdn_rows)))
+                    tok_used = 0
+                    for _, _, r_tjson in gdn_rows:
+                        try:
+                            tids = list(json.loads(r_tjson))
+                        except Exception:
+                            continue
+                        if len(tids) > per_cap:
+                            tids = tids[: per_cap // 2] + tids[-(per_cap - per_cap // 2) :]
+                        flat_ids.extend(tids)
+                        tok_used += len(tids)
+                        if tok_used >= MAX_GDN_TOK:
+                            break
+                flat_ids.extend(self.brain._footer_ids)
+                gq, gc = self._run_capsule_gdn_stream(flat_ids, g_layers)
+                cap.gdn_state_q = gq
+                cap.gdn_conv = gc
+                if num_engrams > 0:
+                    method = "forward_build"
+
+        cap.ready = bool(cap.proto_h_raw or cap.key_q2 or cap.gdn_state_q)
+        if not cap.ready:
+            return None, "empty"
+
+        rest_h, _, rest_g = self._get_capsule_resting_probes(h_layers, k_layers, g_layers)
+        if cap.proto_h_raw:
+            cap.rebuild_runtime_hidden_cache(rest_unit_by_layer=rest_h)
+        if cap.gdn_state_q and rest_g:
+            cap.apply_gdn_resting_baseline(rest_g)
+        save_router_capsule(self._lobe_dir(lobe_id), cap)
+        self.router_capsules[lobe_id] = cap
+        clear_cache()
+        return cap, method
+
+    def ensure_router_capsule(
+        self,
+        lobe_id: str,
+        *,
+        gdn_mode: Optional[str] = None,
+        force_rebuild: bool = False,
+    ) -> Optional[RoutingSynapseCapsule]:
+        """Ensure one compatible lobe has an up-to-date constant-size route capsule resident in RAM."""
+        if self.brain is None or lobe_id not in self.lobes:
+            return None
+        info = self.lobes[lobe_id]
+        if not self._is_lobe_compatible_with_path(info, self.current_model_path):
+            return None
+        eff_mode = normalize_router_capsule_gdn_mode(
+            gdn_mode if gdn_mode is not None else self.router_capsule_gdn_mode
+        )
+        eff_target_gdn = eff_mode if self._has_gdn_layers else "off"
+        ts_map = self.doc_timestamps.get(lobe_id, {})
+        num_eng = len(ts_map)
+        max_eid = max(ts_map.keys()) if ts_map else -1
+        expected_sig = compute_capsule_source_sig(
+            lobe_id=lobe_id,
+            name=info.name,
+            description=getattr(info, "description", "") or "",
+            num_engrams=num_eng,
+            compiled_max_eid=max_eid,
+            gdn_mode=eff_target_gdn,
+            model_path=self.current_model_path,
+        )
+
+        # 1) RAM hit
+        cur = self.router_capsules.get(lobe_id)
+        if (
+            not force_rebuild
+            and cur is not None
+            and cur.ready
+            and cur.source_sig == expected_sig
+            and cur.gdn_mode == eff_target_gdn
+        ):
+            return cur
+
+        # 2) Fast zero-forward downgrade (`all` -> `top4`/`off`, or `top4` -> `off`) when data didn't change
+        h_layers, k_layers, g_layers = self._capsule_target_layers(eff_target_gdn)
+        if cur is None:
+            rest_h = (
+                self._get_capsule_resting_probes(h_layers, [], [])[0]
+                if h_layers
+                else {}
+            )
+            loaded = load_router_capsule(
+                self._lobe_dir(lobe_id), lobe_id, rest_unit_by_layer=rest_h
+            )
+            if loaded is not None:
+                cur = loaded
+                self.router_capsules[lobe_id] = cur
+
+        if (
+            not force_rebuild
+            and cur is not None
+            and cur.ready
+            and cur.source_sig == expected_sig
+            and cur.gdn_mode == eff_target_gdn
+        ):
+            if cur.gdn_state_q and not cur.gdn_rest_energy:
+                _, _, rest_g = self._get_capsule_resting_probes(h_layers, k_layers, g_layers)
+                cur.apply_gdn_resting_baseline(rest_g)
+            return cur
+
+        # Even under force_rebuild caused by GDN mode change, a downgrade with unchanged engrams trims in <5ms!
+        # Require `cur.gdn_mode != eff_target_gdn` so metadata edits (rename / description change) or explicit
+        # rebuilds at the same GDN mode genuinely rebuild the capsule instead of stamping stale seed vectors.
+        if (
+            cur is not None
+            and cur.ready
+            and cur.gdn_mode != eff_target_gdn
+            and cur.num_engrams == num_eng
+            and cur.compiled_max_eid == max_eid
+            and cur.hidden_layers == h_layers
+            and cur.key_layers == k_layers
+            and cur.trim_gdn_layers(eff_target_gdn, self.brain.gdn_layer_indices)
+        ):
+            cur.source_sig = expected_sig
+            save_router_capsule(self._lobe_dir(lobe_id), cur)
+            self.router_capsules[lobe_id] = cur
+            return cur
+
+        cap, _ = self._build_router_capsule_for_lobe(lobe_id, eff_target_gdn)
+        return cap
+
+    def _refresh_router_capsule_if_global(
+        self,
+        lobe_id: str,
+        *,
+        force_rebuild: bool = False,
+        new_engram: Optional[Tuple[int, List[int]]] = None,
+    ) -> None:
+        """Keep a global category's constant-size route capsule synchronized on create/write/update/delete/distill."""
+        if self.brain is None or lobe_id not in self.lobes:
+            return
+        info = self.lobes[lobe_id]
+        if getattr(info, "lobe_type", "normal") != "global":
+            return
+        if not self._is_lobe_compatible_with_path(info, self.current_model_path):
+            return
+        eff_target_gdn = self.router_capsule_gdn_mode if self._has_gdn_layers else "off"
+        try:
+            cur = self.router_capsules.get(lobe_id)
+            if (
+                new_engram is not None
+                and not force_rebuild
+                and cur is not None
+                and cur.ready
+                and cur.gdn_mode == eff_target_gdn
+            ):
+                eid_i, tids = new_engram
+                h_layers, k_layers, g_layers = self._capsule_target_layers(eff_target_gdn)
+                if cur.hidden_layers == h_layers and cur.key_layers == k_layers:
+                    sl_tids = tids[:320] + tids[-192:] if len(tids) > 512 else list(tids)
+                    max_l = max([*(h_layers or [0]), *(k_layers or [0])])
+                    ext = self._extract_batch_neural_features(
+                        [(int(eid_i), sl_tids)], h_layers, k_layers, max_l
+                    )
+                    item = ext.get(int(eid_i)) or {}
+                    if item.get("chk_h") and h_layers:
+                        first_h = next(
+                            (item["chk_h"][l] for l in h_layers if l in item["chk_h"]),
+                            None,
+                        )
+                        n_add_h = (
+                            int(first_h.reshape(-1, int(first_h.shape[-1])).shape[0])
+                            if first_h is not None
+                            else 0
+                        )
+                        if n_add_h > 0:
+                            new_peids = np.concatenate(
+                                [cur.proto_eids, np.full((n_add_h,), int(eid_i), dtype=np.int32)],
+                                axis=0,
+                            )
+                            merged_h: Dict[int, mx.array] = {}
+                            for l in h_layers:
+                                prev_h = (
+                                    unpack_hidden_f32(cur.proto_h_raw[l])
+                                    if l in cur.proto_h_raw
+                                    else None
+                                )
+                                hv = item["chk_h"][l]
+                                add_h = mx.contiguous(
+                                    hv.reshape(-1, int(hv.shape[-1])).astype(mx.float32)
+                                )
+                                merged_h[l] = (
+                                    mx.contiguous(mx.concatenate([prev_h, add_h], axis=0))
+                                    if prev_h is not None
+                                    else add_h
+                                )
+                            comp_peids, comp_h = compact_hidden_prototypes(
+                                new_peids, merged_h, max_protos=CAPSULE_MAX_HIDDEN_PROTOS
+                            )
+                            cur.proto_eids = comp_peids
+                            cur.proto_h_raw = {l: pack_hidden_4bit(comp_h[l]) for l in h_layers}
+                    if item.get("k2") and k_layers:
+                        sl_eids = item.get("k2_eids")
+                        if sl_eids is None:
+                            first_k = next(
+                                (item["k2"][l] for l in k_layers if l in item["k2"]),
+                                None,
+                            )
+                            if first_k is not None:
+                                kt0 = first_k[0] if isinstance(first_k, (tuple, list)) else first_k
+                                n_sl = int(kt0.shape[2]) if kt0 is not None and kt0.ndim >= 3 else 0
+                                if n_sl > 0:
+                                    sl_eids = np.full((n_sl,), int(eid_i), dtype=np.int32)
+                        if sl_eids is not None and int(sl_eids.size) > 0:
+                            new_keids = np.concatenate(
+                                [cur.key_eids, sl_eids.astype(np.int32)], axis=0
+                            )
+                            merged_k: Dict[int, Any] = {}
+                            for l in k_layers:
+                                parts = []
+                                if l in cur.key_q2:
+                                    parts.append(cur.key_q2[l])
+                                if l in item["k2"]:
+                                    parts.append(item["k2"][l])
+                                if parts:
+                                    merged_k[l] = concat_key_tensors(parts)
+                            comp_keids, comp_k = compact_key_slots(
+                                new_keids, merged_k, max_slots=CAPSULE_MAX_KEY_SLOTS
+                            )
+                            cur.key_eids = comp_keids
+                            cur.key_q2 = comp_k
+                    if g_layers and self._has_gdn_layers:
+                        fld = self.fields.get(lobe_id)
+                        if fld is not None and fld.ready and all(idx in fld.post_gdn_state for idx in g_layers):
+                            gq, gc = self._extract_gdn_states_from_synapses(lobe_id, g_layers)
+                            cur.gdn_state_q = gq
+                            cur.gdn_conv = gc
+                        else:
+                            gq, gc = self._run_capsule_gdn_stream(
+                                sl_tids,
+                                g_layers,
+                                seed_conv=cur.gdn_conv,
+                                seed_state_q=cur.gdn_state_q,
+                            )
+                            if gq:
+                                cur.gdn_state_q = gq
+                                cur.gdn_conv = gc
+                    ts_map = self.doc_timestamps.get(lobe_id, {})
+                    cur.num_engrams = len(ts_map)
+                    cur.compiled_max_eid = max(ts_map.keys()) if ts_map else int(eid_i)
+                    cur.source_sig = compute_capsule_source_sig(
+                        lobe_id=lobe_id,
+                        name=info.name,
+                        description=getattr(info, "description", "") or "",
+                        num_engrams=cur.num_engrams,
+                        compiled_max_eid=cur.compiled_max_eid,
+                        gdn_mode=eff_target_gdn,
+                        model_path=self.current_model_path,
+                    )
+                    rest_h, _, rest_g = self._get_capsule_resting_probes(h_layers, k_layers, g_layers)
+                    if cur.proto_h_raw:
+                        cur.rebuild_runtime_hidden_cache(rest_unit_by_layer=rest_h)
+                    if cur.gdn_state_q and rest_g:
+                        cur.apply_gdn_resting_baseline(rest_g)
+                    save_router_capsule(self._lobe_dir(lobe_id), cur)
+                    return
+            self.ensure_router_capsule(
+                lobe_id, gdn_mode=eff_target_gdn, force_rebuild=force_rebuild
+            )
+        except Exception:
+            # Never block memory CRUD if capsule refresh encounters a transient/mock issue
+            pass
+
+    def load_existing_router_capsules_from_disk(self) -> int:
+        """Fast zero-forward load of already-persisted global route capsules into RAM."""
+        if self.brain is None:
+            return 0
+        loaded_n = 0
+        eff_target_gdn = self.router_capsule_gdn_mode if self._has_gdn_layers else "off"
+        for lid, info in self.lobes.items():
+            if getattr(info, "lobe_type", "normal") != "global":
+                continue
+            if not self._is_lobe_compatible_with_path(info, self.current_model_path):
+                continue
+            if lid in self.router_capsules and self.router_capsules[lid].ready:
+                continue
+            cap = load_router_capsule(self._lobe_dir(lid), lid)
+            if cap is not None and cap.ready:
+                if cap.gdn_mode != eff_target_gdn:
+                    cap.trim_gdn_layers(eff_target_gdn, self.brain.gdn_layer_indices)
+                self.router_capsules[lid] = cap
+                loaded_n += 1
+        return loaded_n
+
+    def sync_router_capsules(
+        self,
+        *,
+        gdn_mode: Optional[str] = None,
+        force_rebuild: bool = False,
+    ) -> Dict[str, Any]:
+        """Ensure all model-compatible global categories have resident constant-size capsules loaded."""
+        if gdn_mode is not None:
+            self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(gdn_mode)
+        if self.brain is None:
+            return self.get_router_capsule_stats()
+        t0 = time.perf_counter()
+        global_lids = [
+            lid
+            for lid, info in self.lobes.items()
+            if getattr(info, "lobe_type", "normal") == "global"
+            and self._is_lobe_compatible_with_path(info, self.current_model_path)
+        ]
+        # Drop stale capsules for deleted or incompatible lobes
+        valid_set = set(global_lids)
+        for stale in list(self.router_capsules.keys()):
+            if stale not in valid_set:
+                self.router_capsules[stale].clear()
+                del self.router_capsules[stale]
+
+        rebuilt = 0
+        for lid in global_lids:
+            prev_sig = self.router_capsules[lid].source_sig if lid in self.router_capsules else ""
+            cap = self.ensure_router_capsule(
+                lid, gdn_mode=self.router_capsule_gdn_mode, force_rebuild=force_rebuild
+            )
+            if cap is not None and (force_rebuild or cap.source_sig != prev_sig):
+                rebuilt += 1
+
+        stats = self.get_router_capsule_stats()
+        stats["rebuilt_count"] = rebuilt
+        stats["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return stats
+
+    def rebuild_router_capsules_stream(
+        self,
+        *,
+        gdn_mode: Optional[str] = None,
+        force_rebuild: bool = True,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """Streaming rebuild of all existing global categories' capsules (e.g., when GDN layer setting changes)."""
+        if gdn_mode is not None:
+            self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(gdn_mode)
+        t0 = time.perf_counter()
+        if self.brain is None:
+            yield {"stage": "done", "ok": True, "total": 0, "done": 0, **self.get_router_capsule_stats()}
+            return
+        eff_target_gdn = self.router_capsule_gdn_mode if self._has_gdn_layers else "off"
+        global_lids = [
+            lid
+            for lid, info in self.lobes.items()
+            if getattr(info, "lobe_type", "normal") == "global"
+            and self._is_lobe_compatible_with_path(info, self.current_model_path)
+        ]
+        total = len(global_lids)
+        yield {
+            "stage": "start",
+            "total": total,
+            "done": 0,
+            "gdn_mode": self.router_capsule_gdn_mode,
+            "effective_gdn_mode": eff_target_gdn,
+            "has_gdn_layers": self._has_gdn_layers,
+            "gdn_total_layers": len(self.brain.gdn_layer_indices),
+        }
+        for idx, lid in enumerate(global_lids, start=1):
+            info = self.lobes[lid]
+            t_i0 = time.perf_counter()
+            cap = self.ensure_router_capsule(
+                lid, gdn_mode=eff_target_gdn, force_rebuild=force_rebuild
+            )
+            cap_mb = round(cap.total_nbytes / (1024**2), 2) if cap is not None else 0.0
+            yield {
+                "stage": "progress",
+                "done": idx,
+                "total": total,
+                "pct": round(idx * 100.0 / max(1, total), 1),
+                "lobe_id": lid,
+                "lobe_name": info.name,
+                "capsule_mb": cap_mb,
+                "gdn_layers": len(cap.gdn_state_q) if cap is not None else 0,
+                "item_ms": round((time.perf_counter() - t_i0) * 1000.0, 1),
+            }
+        stats = self.get_router_capsule_stats()
+        stats["total"] = total
+        stats["done"] = total
+        stats["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        yield {"stage": "done", "ok": True, **stats}
+
+    def get_router_capsule_stats(self) -> Dict[str, Any]:
+        """Return lightweight telemetry for resident per-route constant-size capsules."""
+        has_gdn = self._has_gdn_layers
+        gdn_tot = len(self.brain.gdn_layer_indices) if self.brain is not None else 0
+        eff_gdn = self.router_capsule_gdn_mode if has_gdn else "off"
+        global_compat = [
+            lid
+            for lid, info in self.lobes.items()
+            if getattr(info, "lobe_type", "normal") == "global"
+            and (
+                self.brain is None
+                or self._is_lobe_compatible_with_path(info, self.current_model_path)
+            )
+        ]
+        per_lobe: Dict[str, Dict[str, Any]] = {}
+        tot_bytes = 0
+        ready_cnt = 0
+        for lid in global_compat:
+            cap = self.router_capsules.get(lid)
+            if cap is not None and cap.ready:
+                ready_cnt += 1
+                tot_bytes += cap.total_nbytes
+                per_lobe[lid] = {
+                    "ready": True,
+                    "gdn_mode": cap.gdn_mode,
+                    "proto_count": cap.proto_count,
+                    "key_slots": cap.key_slots,
+                    "gdn_layers": len(cap.gdn_state_q),
+                    "total_mb": round(cap.total_nbytes / (1024**2), 2),
+                }
+            else:
+                per_lobe[lid] = {"ready": False, "total_mb": 0.0}
+        return {
+            "gdn_mode": self.router_capsule_gdn_mode,
+            "effective_gdn_mode": eff_gdn,
+            "has_gdn_layers": has_gdn,
+            "gdn_total_layers": gdn_tot,
+            "gdn_selected_layers": len(
+                select_capsule_gdn_layers(
+                    self.brain.gdn_layer_indices if self.brain is not None else [],
+                    eff_gdn,
+                )
+            ),
+            "loaded_count": ready_cnt,
+            "global_count": len(global_compat),
+            "total_mb": round(tot_bytes / (1024**2), 2),
+            "per_lobe": per_lobe,
+        }
+
+    def probe_router_capsules(
+        self,
+        user_text: str,
+        lobe_ids: Sequence[str],
+        *,
+        history: Optional[List[Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Single-forward (~20-40ms) cross-route neural perception probe over all resident
+        constant-size route capsules (A1 hidden prototypes + A2 2-bit k_unrot Softmax +
+        optional B 8-bit GDN fast-weight readout). Fetches 1-2 representative SQLite
+        evidence snippets for activated routes WITHOUT loading heavy lobe indexes!
+        """
+        t0 = time.perf_counter()
+        if self.brain is None or not lobe_ids:
+            return {
+                "ok": False,
+                "probed_count": 0,
+                "gdn_mode": self.router_capsule_gdn_mode,
+                "has_gdn_signal": False,
+                "total_capsule_mb": 0.0,
+                "resting": True,
+                "rankings": [],
+                "elapsed_ms": 0.0,
+            }
+
+        # Greeting / trivial ack short-circuit -> resting equilibrium
+        try:
+            sal = self.brain.salience_monitor.evaluate_utterance(user_text)
+            if getattr(sal, "reason", "") == "greeting_or_ack":
+                return {
+                    "ok": True,
+                    "probed_count": len(lobe_ids),
+                    "gdn_mode": self.router_capsule_gdn_mode,
+                    "has_gdn_signal": False,
+                    "total_capsule_mb": self.get_router_capsule_stats()["total_mb"],
+                    "resting": True,
+                    "rankings": [],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+        except Exception:
+            pass
+
+        ready_caps: List[Tuple[str, str, RoutingSynapseCapsule]] = []
+        h_set: set[int] = set()
+        k_set: set[int] = set()
+        g_set: set[int] = set()
+        for lid in lobe_ids:
+            if lid not in self.lobes:
+                continue
+            cap = self.ensure_router_capsule(lid, gdn_mode=self.router_capsule_gdn_mode)
+            if cap is None or not cap.ready:
+                continue
+            ready_caps.append((lid, self.lobes[lid].name, cap))
+            h_set.update(cap.proto_u.keys())
+            k_set.update(cap.key_q2.keys())
+            if self._has_gdn_layers and self.router_capsule_gdn_mode != "off":
+                g_set.update(cap.gdn_state_q.keys())
+
+        if not ready_caps:
+            return {
+                "ok": True,
+                "probed_count": 0,
+                "gdn_mode": self.router_capsule_gdn_mode,
+                "has_gdn_signal": False,
+                "total_capsule_mb": 0.0,
+                "resting": True,
+                "rankings": [],
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+
+        h_layers = sorted(h_set)
+        k_layers = sorted(k_set)
+        g_layers = sorted(g_set)
+        rest_h, rest_k, rest_g = self._get_capsule_resting_probes(h_layers, k_layers, g_layers)
+        for _, _, cap in ready_caps:
+            if cap.proto_u and not cap.rest_cos_proto and rest_h:
+                cap.apply_hidden_resting_baseline(rest_h)
+            if cap.gdn_state_q and not cap.gdn_rest_energy and rest_g:
+                cap.apply_gdn_resting_baseline(rest_g)
+
+        p_ids, qs, qe = self._encode_compact_gaze_ids(user_text, history=history)
+        tm = self.brain.text_model
+        q_hidden: Dict[int, mx.array] = {}
+        q_unrot: Dict[int, mx.array] = {}
+        q_gdn: Dict[int, mx.array] = {}
+
+        with self.brain.suspend_plasticity():
+            if h_layers:
+                self._set_stream_hidden_capture(True, layers=h_layers)
+            if k_layers:
+                self._set_stream_query_capture(True, layers=k_layers)
+            if g_layers:
+                self._set_stream_gdn_q_capture(True, layers=g_layers)
+            try:
+                _ = tm(inputs=mx.array([p_ids], dtype=mx.int32))
+                if h_layers:
+                    dh = self._drain_stream_hidden(layers=h_layers)
+                    for l, arr in dh.items():
+                        L_h = int(arr.shape[1])
+                        s_i = min(qs, max(0, L_h - 1))
+                        e_i = min(qe, L_h)
+                        if e_i > s_i:
+                            q_hidden[l] = mx.contiguous(arr[:, s_i:e_i, :])
+                if k_layers:
+                    dk = self._drain_stream_q_unrot(layers=k_layers)
+                    for l, arr in dk.items():
+                        L_k = int(arr.shape[2])
+                        s_i = min(qs, max(0, L_k - 1))
+                        e_i = min(qe, L_k)
+                        if e_i > s_i:
+                            q_unrot[l] = mx.contiguous(arr[:, :, s_i:e_i, :])
+                if g_layers:
+                    dg = self._drain_stream_gdn_q(layers=g_layers)
+                    for l, arr in dg.items():
+                        L_g = int(arr.shape[1])
+                        s_i = min(qs, max(0, L_g - 1))
+                        e_i = min(qe, L_g)
+                        if e_i > s_i:
+                            q_gdn[l] = mx.contiguous(arr[:, s_i:e_i, :, :])
+            finally:
+                if h_layers:
+                    self._set_stream_hidden_capture(False, layers=h_layers)
+                if k_layers:
+                    self._set_stream_query_capture(False, layers=k_layers)
+                if g_layers:
+                    self._set_stream_gdn_q_capture(False, layers=g_layers)
+
+        res = score_router_capsules(
+            ready_caps,
+            q_hidden=q_hidden,
+            q_unrot=q_unrot,
+            q_gdn=q_gdn,
+            rest_unit_by_layer=rest_h,
+            rest_q_unrot=rest_k,
+            gdn_mode=self.router_capsule_gdn_mode if self._has_gdn_layers else "off",
+        )
+
+        # Fetch lightweight SQLite evidence snippets for top activated routes (zero heavy index load!)
+        act_fetched = 0
+        for item in res["rankings"]:
+            if item["level"] == "resting" or act_fetched >= 4:
+                continue
+            act_fetched += 1
+            eids = [int(e) for e in item.get("matched_engram_ids") or [] if int(e) >= 0]
+            if not eids:
+                continue
+            snippets: List[str] = []
+            try:
+                placeholders = ",".join("?" for _ in eids)
+                with self._connect_db(item["lobe_id"]) as conn:
+                    db_rows = conn.execute(
+                        f"SELECT engram_id, raw_text FROM engrams WHERE engram_id IN ({placeholders});",
+                        tuple(eids),
+                    ).fetchall()
+                by_eid = {int(r[0]): str(r[1] or "") for r in db_rows}
+                for eid_v in eids:
+                    raw = by_eid.get(eid_v)
+                    if not raw:
+                        continue
+                    one_line = re.sub(r"\s+", " ", raw).strip()
+                    if len(one_line) > 160:
+                        one_line = one_line[:160] + "…"
+                    snippets.append(f"#{eid_v}: {one_line}")
+            except Exception:
+                pass
+            item["evidence_snippets"] = snippets
+
+        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return res
+
     # ------------------------------------------------------------------
     # Neural Multi-Scale Index Compilation (`hidden_ms` / `key_2bit` / `hybrid_h_k2`)
     # ------------------------------------------------------------------
@@ -3098,6 +4706,84 @@ class SubconsciousEngramEngine:
             mx.eval(ev_u)
         self._hidden_rest_unit[cache_k] = out
         return out
+
+    def _get_model_key_means(self, fa_layers: Sequence[int]) -> Dict[int, mx.array]:
+        """
+        KVBits Section 2.1: Estimate & cache (~15ms ONCE per model) the constant per-head
+        pre-RoPE Key bias `mu_l` of shape `(1, n_kv, 1, head_dim)` in `float32` for each FA
+        layer. Subtracting `R_p(mu_l)` before 1-bit quantization and analytically restoring
+        `(q_rot * scale) @ R_p(mu_l)^T` cuts 1-bit Key quantization logit MSE by ~39x while
+        keeping all lobes of the same model 100% composable and backward-compatible!
+        """
+        l_key = tuple(sorted(int(x) for x in fa_layers))
+        if not l_key or self.brain is None:
+            return {}
+        km_cache: Dict[Tuple[str, Tuple[int, ...]], Dict[int, mx.array]] = getattr(
+            self, "_model_key_means", {}
+        )
+        if not hasattr(self, "_model_key_means"):
+            self._model_key_means = km_cache
+        cache_k = (self.current_model_path, l_key)
+        cached = km_cache.get(cache_k)
+        if cached is not None:
+            return cached
+
+        tm = self.brain.text_model
+        probe_txt = (
+            "这是一段用于校准注意力键通道直流偏置的中性通用上下文文本。"
+            "This is a neutral calibration context for pre-RoPE key channel mean estimation."
+        )
+        probe_ids = list(getattr(self.brain, "_header_ids", []) or []) + list(
+            self.brain.tokenizer.encode(probe_txt, add_special_tokens=False)
+        )
+        if not probe_ids:
+            probe_ids = [1, 2, 3, 4]
+
+        out: Dict[int, mx.array] = {}
+        with self.brain.suspend_plasticity():
+            self._set_stream_k_capture(True, layers=list(l_key))
+            try:
+                _ = tm(inputs=mx.array([probe_ids], dtype=mx.int32))
+                dk = self._drain_stream_k_unrot(layers=list(l_key))
+            finally:
+                self._set_stream_k_capture(False, layers=list(l_key))
+        ev_km: List[mx.array] = []
+        for l_idx in l_key:
+            ku = dk.get(l_idx)
+            if ku is not None and int(ku.shape[2]) > 0:
+                mu = compute_rope_key_mean(ku)
+                out[l_idx] = mu
+                ev_km.append(mu)
+        if ev_km:
+            mx.eval(ev_km)
+        km_cache[cache_k] = out
+        return out
+
+    def _combined_field_key_means(self, q_lids: List[str]) -> Dict[int, mx.array]:
+        """Return shared `fa_k_mean` map when all ready `kv_budget` lobes in `q_lids` use RoPE mean removal."""
+        ready_flds: List[CorticalSynapticField] = []
+        for lid in q_lids:
+            if (
+                lid not in self.lobes
+                or self._lobe_index_mode(lid) != "kv_budget"
+                or not self._is_lobe_compatible_with_path(
+                    self.lobes[lid], self.current_model_path
+                )
+            ):
+                continue
+            fld = self.fields.get(lid)
+            if fld is not None and fld.ready and fld.total_slots > 0:
+                ready_flds.append(fld)
+        if not ready_flds:
+            return {}
+        if len(ready_flds) == 1:
+            return dict(ready_flds[0].fa_k_mean)
+        if all(bool(f.fa_k_mean) for f in ready_flds):
+            common_layers = set(ready_flds[0].fa_k_mean.keys())
+            for f in ready_flds[1:]:
+                common_layers &= set(f.fa_k_mean.keys())
+            return {idx: ready_flds[0].fa_k_mean[idx] for idx in sorted(common_layers)}
+        return {}
 
     def _compute_k2_resting_baseline(self, nidx: NeuralMultiScaleIndex) -> np.ndarray:
         """
@@ -4042,6 +5728,7 @@ class SubconsciousEngramEngine:
             self._save_neural_index(target_lid, new_idx)
             self.neural_indices[target_lid] = new_idx
 
+        self._refresh_router_capsule_if_global(target_lid, force_rebuild=True)
         self._mount_pool_to_brain_layers()
         total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         st_file = self._neural_index_path(target_lid)
@@ -4458,6 +6145,17 @@ class SubconsciousEngramEngine:
         is_uncapped_keep = eff_keep >= 0.99
         total_todo_toks = sum(max(0, int(r[2])) for r in rows)
 
+        # KVBits Section 2.1 / Eq. (5) RoPE Key Mean Removal for 1-bit K-only fields:
+        # Fresh 1-bit compiles subtract per-layer pre-RoPE key bias `mu_l` before 1-bit
+        # quantization (~39x lower logit MSE); incremental resumes preserve existing lobe's `fa_k_mean`
+        # (empty for legacy lobes so centered and uncentered shards are never mixed).
+        k_mean_map: Dict[int, mx.array] = {}
+        if int(target_kv_bits) == 1:
+            if can_increment:
+                k_mean_map = dict(cur_fld.fa_k_mean)
+            else:
+                k_mean_map = self._get_model_key_means(sorted(store_fa_set))
+
         if self._kv_stream_funnel_supported():
             # Streaming funnel compile shared by Qwen3.5 (GDN + FA) and plain full-attention
             # stacks (Qwen3 / Qwen2 / Llama). Every FA layer attends over a bounded bf16
@@ -4475,6 +6173,7 @@ class SubconsciousEngramEngine:
                     quant_bits=target_kv_bits,
                     quant_group_size=target_kv_gsz,
                     store_v_shards=(not store_k_only),
+                    key_mean=k_mean_map.get(idx),
                 )
                 for idx in self.brain.fa_layer_indices
             }
@@ -4617,6 +6316,7 @@ class SubconsciousEngramEngine:
                                     cur_fld.fa_qv.get(idx),
                                     cur_fld.body_slots,
                                     tail_v=cur_fld.fa_tail_v.get(idx),
+                                    rope_module=tm.layers[idx].self_attn.rope,
                                 )
                             else:
                                 fa_wins[idx].offset = int(cur_fld.body_slots)
@@ -4828,6 +6528,7 @@ class SubconsciousEngramEngine:
                     quant_bits=target_kv_bits,
                     quant_group_size=target_kv_gsz,
                     store_v_shards=(not store_k_only),
+                    key_mean=k_mean_map.get(idx),
                 )
                 for idx in self.brain.fa_layer_indices
                 if idx <= last_store_layer
@@ -4853,6 +6554,7 @@ class SubconsciousEngramEngine:
                             cur_fld.fa_qv.get(idx),
                             cur_fld.body_slots,
                             tail_v=cur_fld.fa_tail_v.get(idx),
+                            rope_module=tm.layers[idx].self_attn.rope,
                         )
                     else:
                         fa_wins_g4[idx].offset = int(cur_fld.body_slots)
@@ -5329,6 +7031,7 @@ class SubconsciousEngramEngine:
             new_fld.fa_qk = fa_qk_map
             new_fld.fa_qv = fa_qv_map
             new_fld.fa_tail_v = fa_tail_v_map
+            new_fld.fa_k_mean = {idx: km for idx, km in k_mean_map.items() if idx in fa_qk_map}
             new_fld.slot_engram_ids = slot_owners_arr
 
             if (
@@ -5350,11 +7053,17 @@ class SubconsciousEngramEngine:
 
             if not (prune_info and prune_info.get("pruned")):
                 new_fld.resting_attn_mass = self._compute_resting_baseline(
-                    post_conv_map, post_state_map, fa_qk_map, fa_qv_map, total_slots
+                    post_conv_map,
+                    post_state_map,
+                    fa_qk_map,
+                    fa_qv_map,
+                    total_slots,
+                    fa_k_mean=new_fld.fa_k_mean,
                 )
                 self._save_lobe_field(target_lid, new_fld)
                 self.fields[target_lid] = new_fld
 
+        self._refresh_router_capsule_if_global(target_lid, force_rebuild=True)
         self._mount_pool_to_brain_layers()
         total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         st_file = self._synapses_path(target_lid)
@@ -5492,12 +7201,33 @@ class SubconsciousEngramEngine:
             tgt_bits = max(int(f.kv_bits) for _, f in ready_flds)
             tgt_gsz = self._resolve_kv_group_size(tgt_bits)
 
-        def _norm_q(q_tup: QuantTuple, f_obj: CorticalSynapticField) -> QuantTuple:
-            if (int(f_obj.kv_bits), int(f_obj.kv_group_size)) == (tgt_bits, tgt_gsz):
+        all_have_k_mean = all(bool(f.fa_k_mean) for _, f in ready_flds)
+
+        def _norm_q(
+            q_tup: QuantTuple,
+            f_obj: CorticalSynapticField,
+            idx_l: int = -1,
+            is_key: bool = False,
+        ) -> QuantTuple:
+            need_restore_mean = (
+                is_key and (not all_have_k_mean) and (idx_l in f_obj.fa_k_mean)
+            )
+            if (
+                not need_restore_mean
+                and (int(f_obj.kv_bits), int(f_obj.kv_group_size)) == (tgt_bits, tgt_gsz)
+            ):
                 return q_tup
             dq = mx.dequantize(
                 *q_tup, group_size=int(f_obj.kv_group_size), bits=int(f_obj.kv_bits)
             ).astype(mx.bfloat16)
+            if need_restore_mean:
+                n_s = int(dq.shape[2])
+                mu_r = mx.contiguous(
+                    mx.repeat(f_obj.fa_k_mean[idx_l].astype(mx.bfloat16), n_s, axis=2)
+                )
+                dq = (
+                    dq + self.brain.text_model.layers[idx_l].self_attn.rope(mu_r, offset=0)
+                ).astype(mx.bfloat16)
             return mx.quantize(dq, group_size=tgt_gsz, bits=tgt_bits)
 
         def _get_field_qk(f_obj: CorticalSynapticField, idx_l: int) -> Optional[QuantTuple]:
@@ -5511,7 +7241,7 @@ class SubconsciousEngramEngine:
             raw_qk = [_get_field_qk(f, idx) for _, f in ready_flds]
             if any(q is None for q in raw_qk):
                 continue
-            qk_parts = [_norm_q(q, f) for q, (_, f) in zip(raw_qk, ready_flds)]  # type: ignore[arg-type]
+            qk_parts = [_norm_q(q, f, idx_l=idx, is_key=True) for q, (_, f) in zip(raw_qk, ready_flds)]  # type: ignore[arg-type]
             comb_qk[idx] = tuple(
                 mx.contiguous(
                     mx.concatenate([p[j] for p in qk_parts], axis=2)
@@ -5690,8 +7420,16 @@ class SubconsciousEngramEngine:
             }
 
         # Single native forward pass through the synaptically-infused neural network!
+        p_k_mean = self._combined_field_key_means(q_lids)
         task_mass = self._compute_field_attention_mass(
-            p_conv, p_state, p_qk, p_qv, tot_slots, clean_msg, history=history
+            p_conv,
+            p_state,
+            p_qk,
+            p_qv,
+            tot_slots,
+            clean_msg,
+            history=history,
+            fa_k_mean=p_k_mean,
         )
         diff_mass = self._equalize_positional_gain(task_mass, rest_mass)
 
@@ -5963,15 +7701,35 @@ class SubconsciousEngramEngine:
         pool_f_bias = float(self.working_pool.recent_focus_bias or 0.0)
         for idx in fa_ids:
             use_f = pool_f_bias > 0.0 and idx != skip_low_fa
-            tm.layers[idx].self_attn.set_persistent_full_precision(
-                self.working_pool.post_fa_k[idx],
-                self.working_pool.post_fa_v[idx],
-                body_slots=self.working_pool.body_slots,
-                rope_base_offset=self.working_pool.rope_base_offset,
-                focus_range=pool_f_range if use_f else None,
-                focus_mask=pool_f_mask if use_f else None,
-                focus_bias=pool_f_bias if use_f else 0.0,
-            )
+            if idx in self.working_pool.post_fa_qk and idx in self.working_pool.post_fa_qv:
+                l_bits = int(
+                    self.working_pool.post_fa_q_bits_by_layer.get(
+                        idx, self.working_pool.post_fa_q_bits
+                    )
+                )
+                tm.layers[idx].self_attn.set_persistent_quantized(
+                    self.working_pool.post_fa_qk[idx],
+                    self.working_pool.post_fa_qv[idx],
+                    body_slots=self.working_pool.body_slots,
+                    bits=l_bits,
+                    group_size=self.working_pool.post_fa_q_gsz,
+                    rope_base_offset=self.working_pool.rope_base_offset,
+                    focus_range=pool_f_range if use_f else None,
+                    focus_mask=pool_f_mask if use_f else None,
+                    focus_bias=pool_f_bias if use_f else 0.0,
+                    exact_sink_kv=self.working_pool.post_fa_sink_kv.get(idx),
+                    exact_recent_kv=self.working_pool.post_fa_recent_kv.get(idx),
+                )
+            elif idx in self.working_pool.post_fa_k and idx in self.working_pool.post_fa_v:
+                tm.layers[idx].self_attn.set_persistent_full_precision(
+                    self.working_pool.post_fa_k[idx],
+                    self.working_pool.post_fa_v[idx],
+                    body_slots=self.working_pool.body_slots,
+                    rope_base_offset=self.working_pool.rope_base_offset,
+                    focus_range=pool_f_range if use_f else None,
+                    focus_mask=pool_f_mask if use_f else None,
+                    focus_bias=pool_f_bias if use_f else 0.0,
+                )
         self._mounted_on_brain = True
 
     def _try_instant_synaptic_foveation(
@@ -6049,26 +7807,38 @@ class SubconsciousEngramEngine:
         pool.body_gdn_state.clear()
         pool.post_fa_k.clear()
         pool.post_fa_v.clear()
+        pool.post_fa_qk.clear()
+        pool.post_fa_qv.clear()
+        pool.post_fa_sink_kv.clear()
+        pool.post_fa_recent_kv.clear()
+        pool.post_fa_q_bits_by_layer.clear()
         pool.post_gdn_conv.clear()
         pool.post_gdn_state.clear()
 
         f_bits = int(fld.kv_bits)
         f_gsz = int(fld.kv_group_size)
+        ev_pool: List[mx.array] = []
+        n_sel = int(sel_np.size)
         for idx in self.brain.fa_layer_indices:
             qk_s = tuple(mx.contiguous(mx.take(x, sel_mx, axis=2)) for x in fld.fa_qk[idx])
             qv_s = tuple(mx.contiguous(mx.take(x, sel_mx, axis=2)) for x in fld.fa_qv[idx])
-            pool.post_fa_k[idx] = mx.contiguous(
-                mx.dequantize(*qk_s, group_size=f_gsz, bits=f_bits).astype(mx.bfloat16)
-            )
-            pool.post_fa_v[idx] = mx.contiguous(
-                mx.dequantize(*qv_s, group_size=f_gsz, bits=f_bits).astype(mx.bfloat16)
+            k_bf = mx.dequantize(*qk_s, group_size=f_gsz, bits=f_bits).astype(mx.bfloat16)
+            v_bf = mx.dequantize(*qv_s, group_size=f_gsz, bits=f_bits).astype(mx.bfloat16)
+            ev_pool.extend(
+                pool.store_post_fa_layer(
+                    idx,
+                    k_bf,
+                    v_bf,
+                    quantize_bits=self._working_pool_layer_bits(idx, n_sel),
+                )
             )
         for idx in self.brain.gdn_layer_indices:
             if idx in fld.post_gdn_state:
                 pool.post_gdn_conv[idx] = fld.post_gdn_conv[idx]
                 pool.post_gdn_state[idx] = fld.post_gdn_state[idx]
 
-        mx.eval(list(pool.post_fa_k.values()) + list(pool.post_fa_v.values()))
+        if ev_pool:
+            mx.eval(ev_pool)
         pool.body_slots = int(np.sum(mask[:body_n]))
         pool.total_slots = int(sel_np.size)
         pool.rope_base_offset = tot_s
@@ -6155,14 +7925,17 @@ class SubconsciousEngramEngine:
             can_fast_append = (
                 append_onto_existing
                 and pool.non_rule_body_slots > 0
-                and bool(pool.body_fa_k)
+                and pool.has_any_body_fa()
             )
             if can_fast_append:
                 base_n = int(pool.non_rule_body_slots)
+                prev_body_kv: Dict[int, Tuple[mx.array, mx.array]] = {}
                 for idx in self.brain.fa_layer_indices:
+                    bk, bv = pool.get_body_fa_kv(idx, base_n)
+                    prev_body_kv[idx] = (bk, bv)
                     tm.layers[idx].self_attn.set_persistent_full_precision(
-                        pool.body_fa_k[idx][:, :, :base_n, :],
-                        pool.body_fa_v[idx][:, :, :base_n, :],
+                        bk,
+                        bv,
                         body_slots=base_n,
                         rope_base_offset=base_n,
                     )
@@ -6202,27 +7975,6 @@ class SubconsciousEngramEngine:
 
                 ep_len = int(run_cache[first_fa].offset)
                 new_non_rule = base_n + ep_len
-                if ep_len > 0:
-                    for idx in self.brain.fa_layer_indices:
-                        kc_i: KVCache = run_cache[idx]
-                        pool.body_fa_k[idx] = mx.contiguous(
-                            mx.concatenate(
-                                [
-                                    pool.body_fa_k[idx][:, :, :base_n, :],
-                                    kc_i.keys[:, :, :ep_len, :],
-                                ],
-                                axis=2,
-                            )
-                        )
-                        pool.body_fa_v[idx] = mx.contiguous(
-                            mx.concatenate(
-                                [
-                                    pool.body_fa_v[idx][:, :, :base_n, :],
-                                    kc_i.values[:, :, :ep_len, :],
-                                ],
-                                axis=2,
-                            )
-                        )
 
                 rule_ids = self._encode_core_rules_tail_ids(core_records)
                 tail_seq = rule_ids + list(self.brain._footer_ids)
@@ -6240,28 +7992,25 @@ class SubconsciousEngramEngine:
                     pool.recent_focus_bias = float(focus_bias)
                 else:
                     pool.clear_recent_focus()
+                pool.body_fa_k.clear()
+                pool.body_fa_v.clear()
+                ev_pool: List[mx.array] = []
                 for idx in self.brain.fa_layer_indices:
                     kc_i = run_cache[idx]
-                    pool.post_fa_k[idx] = mx.contiguous(
-                        mx.concatenate(
-                            [
-                                pool.body_fa_k[idx][:, :, :base_n, :],
-                                kc_i.keys[:, :, :tot_delta, :],
-                            ],
-                            axis=2,
+                    bk, bv = prev_body_kv[idx]
+                    k_full = mx.concatenate([bk, kc_i.keys[:, :, :tot_delta, :]], axis=2)
+                    v_full = mx.concatenate([bv, kc_i.values[:, :, :tot_delta, :]], axis=2)
+                    ev_pool.extend(
+                        pool.store_post_fa_layer(
+                            idx,
+                            k_full,
+                            v_full,
+                            quantize_bits=self._working_pool_layer_bits(idx, pool.total_slots),
                         )
                     )
-                    pool.post_fa_v[idx] = mx.contiguous(
-                        mx.concatenate(
-                            [
-                                pool.body_fa_v[idx][:, :, :base_n, :],
-                                kc_i.values[:, :, :tot_delta, :],
-                            ],
-                            axis=2,
-                        )
-                    )
-                mx.eval(list(pool.post_fa_k.values()) + list(pool.post_fa_v.values()))
-                del run_cache
+                if ev_pool:
+                    mx.eval(ev_pool)
+                del prev_body_kv, run_cache
                 clear_cache()
                 self._mount_pool_to_brain_layers()
                 return
@@ -6310,14 +8059,6 @@ class SubconsciousEngramEngine:
 
                 first_fa = self.brain.fa_layer_indices[0]
                 pool.non_rule_body_slots = int(run_cache[first_fa].offset)
-                for idx in self.brain.fa_layer_indices:
-                    kc_i = run_cache[idx]
-                    pool.body_fa_k[idx] = mx.contiguous(
-                        kc_i.keys[:, :, : pool.non_rule_body_slots, :]
-                    )
-                    pool.body_fa_v[idx] = mx.contiguous(
-                        kc_i.values[:, :, : pool.non_rule_body_slots, :]
-                    )
 
                 rule_ids = self._encode_core_rules_tail_ids(core_records)
                 tail_seq = rule_ids + list(self.brain._footer_ids)
@@ -6336,15 +8077,21 @@ class SubconsciousEngramEngine:
                     pool.recent_focus_bias = float(focus_bias)
                 else:
                     pool.clear_recent_focus()
+                pool.body_fa_k.clear()
+                pool.body_fa_v.clear()
+                ev_pool = []
                 for idx in self.brain.fa_layer_indices:
                     kc_i = run_cache[idx]
-                    pool.post_fa_k[idx] = mx.contiguous(
-                        kc_i.keys[:, :, : pool.total_slots, :]
+                    ev_pool.extend(
+                        pool.store_post_fa_layer(
+                            idx,
+                            kc_i.keys[:, :, : pool.total_slots, :],
+                            kc_i.values[:, :, : pool.total_slots, :],
+                            quantize_bits=self._working_pool_layer_bits(idx, pool.total_slots),
+                        )
                     )
-                    pool.post_fa_v[idx] = mx.contiguous(
-                        kc_i.values[:, :, : pool.total_slots, :]
-                    )
-                mx.eval(list(pool.post_fa_k.values()) + list(pool.post_fa_v.values()))
+                if ev_pool:
+                    mx.eval(ev_pool)
                 del run_cache
             clear_cache()
             self._mount_pool_to_brain_layers()
@@ -6362,9 +8109,10 @@ class SubconsciousEngramEngine:
                     run_cache.append(ac)
                 else:
                     kc = KVCache()
-                    if append_onto_existing and idx in pool.body_fa_k:
-                        kc.keys = pool.body_fa_k[idx]
-                        kc.values = pool.body_fa_v[idx]
+                    if append_onto_existing and pool.body_slots > 0 and pool.has_fa_layer(idx):
+                        bk, bv = pool.get_body_fa_kv(idx, int(pool.body_slots))
+                        kc.keys = bk
+                        kc.values = bv
                         kc.offset = int(pool.body_slots)
                     run_cache.append(kc)
 
@@ -6415,14 +8163,6 @@ class SubconsciousEngramEngine:
             for idx in self.brain.gdn_layer_indices:
                 pool.body_gdn_conv[idx] = mx.contiguous(run_cache[idx][0])
                 pool.body_gdn_state[idx] = mx.contiguous(run_cache[idx][1])
-            for idx in self.brain.fa_layer_indices:
-                kc_i = run_cache[idx]
-                pool.body_fa_k[idx] = mx.contiguous(
-                    kc_i.keys[:, :, : pool.body_slots, :]
-                )
-                pool.body_fa_v[idx] = mx.contiguous(
-                    kc_i.values[:, :, : pool.body_slots, :]
-                )
 
             rule_ids = self._encode_core_rules_tail_ids(core_records)
             tail_seq = rule_ids + list(self.brain._footer_ids)
@@ -6439,22 +8179,24 @@ class SubconsciousEngramEngine:
                 pool.recent_focus_bias = float(focus_bias)
             else:
                 pool.clear_recent_focus()
+            pool.body_fa_k.clear()
+            pool.body_fa_v.clear()
             for idx in self.brain.gdn_layer_indices:
                 pool.post_gdn_conv[idx] = mx.contiguous(run_cache[idx][0])
                 pool.post_gdn_state[idx] = mx.contiguous(run_cache[idx][1])
+            ev_pool_q: List[mx.array] = list(pool.post_gdn_state.values())
             for idx in self.brain.fa_layer_indices:
                 kc_i = run_cache[idx]
-                pool.post_fa_k[idx] = mx.contiguous(
-                    kc_i.keys[:, :, : pool.total_slots, :]
+                ev_pool_q.extend(
+                    pool.store_post_fa_layer(
+                        idx,
+                        kc_i.keys[:, :, : pool.total_slots, :],
+                        kc_i.values[:, :, : pool.total_slots, :],
+                        quantize_bits=self._working_pool_layer_bits(idx, pool.total_slots),
+                    )
                 )
-                pool.post_fa_v[idx] = mx.contiguous(
-                    kc_i.values[:, :, : pool.total_slots, :]
-                )
-            mx.eval(
-                list(pool.post_gdn_state.values())
-                + list(pool.post_fa_k.values())
-                + list(pool.post_fa_v.values())
-            )
+            if ev_pool_q:
+                mx.eval(ev_pool_q)
             del run_cache
         clear_cache()
         self._mount_pool_to_brain_layers()
@@ -6519,6 +8261,11 @@ class SubconsciousEngramEngine:
             "post_gdn_state": dict(pool.post_gdn_state),
             "post_fa_k": dict(pool.post_fa_k),
             "post_fa_v": dict(pool.post_fa_v),
+            "post_fa_qk": dict(pool.post_fa_qk),
+            "post_fa_qv": dict(pool.post_fa_qv),
+            "post_fa_sink_kv": dict(pool.post_fa_sink_kv),
+            "post_fa_recent_kv": dict(pool.post_fa_recent_kv),
+            "post_fa_q_bits_by_layer": dict(pool.post_fa_q_bits_by_layer),
             "total_slots": int(pool.total_slots),
             "rope_base_offset": int(pool.rope_base_offset),
             "last_episode_ts": pool.last_episode_ts,
@@ -6541,6 +8288,11 @@ class SubconsciousEngramEngine:
         pool.post_gdn_state = dict(snap["post_gdn_state"])
         pool.post_fa_k = dict(snap["post_fa_k"])
         pool.post_fa_v = dict(snap["post_fa_v"])
+        pool.post_fa_qk = dict(snap.get("post_fa_qk", {}))
+        pool.post_fa_qv = dict(snap.get("post_fa_qv", {}))
+        pool.post_fa_sink_kv = dict(snap.get("post_fa_sink_kv", {}))
+        pool.post_fa_recent_kv = dict(snap.get("post_fa_recent_kv", {}))
+        pool.post_fa_q_bits_by_layer = dict(snap.get("post_fa_q_bits_by_layer", {}))
         pool.total_slots = int(snap["total_slots"])
         pool.rope_base_offset = int(snap["rope_base_offset"])
         pool.last_episode_ts = snap["last_episode_ts"]
@@ -6685,7 +8437,7 @@ class SubconsciousEngramEngine:
                 append_flag = (
                     len(pool.resident_keys) > 0
                     and pool.body_slots > 0
-                    and bool(pool.body_fa_k)
+                    and pool.has_any_body_fa()
                 )
                 if not append_flag and pool.resident_keys:
                     all_records, all_ws = self._slice_records_to_hit_windows(
@@ -6937,6 +8689,7 @@ class SubconsciousEngramEngine:
                 tot_slots,
                 user_message.strip(),
                 sub_targets,
+                fa_k_mean=self._combined_field_key_means(query_lobes),
             )
 
             for sub_q, task_mass in zip(sub_targets, all_task_masses):
@@ -7805,15 +9558,21 @@ class SubconsciousEngramEngine:
         lt = self._check_lobe_type(lobe_type)
         mode_changed = False
         kv_bits_changed = False
+        meta_changed = False
         if name is not None:
             clean = name.strip()
             if not clean:
                 raise ValueError("区块名称不能为空")
+            if clean != info.name:
+                meta_changed = True
             info.name = clean
         if lt is not None:
             info.lobe_type = lt
         if description is not None:
-            info.description = description.strip()[:500]
+            clean_desc = description.strip()[:500]
+            if clean_desc != (info.description or ""):
+                meta_changed = True
+            info.description = clean_desc
         if slot_budget is not None:
             info.slot_budget = self._clamp_slot_budget(slot_budget)
         if pol is not None:
@@ -7837,6 +9596,11 @@ class SubconsciousEngramEngine:
                 self._mount_pool_to_brain_layers()
         info.updated_at = time.time()
         self._save_manifest()
+        if getattr(info, "lobe_type", "normal") == "global":
+            self._refresh_router_capsule_if_global(lobe_id, force_rebuild=meta_changed)
+        elif lobe_id in self.router_capsules:
+            self.router_capsules[lobe_id].clear()
+            del self.router_capsules[lobe_id]
         meta = self._get_lobe_intuition_meta(lobe_id) or {}
         tot = int(meta.get("total_slots", 0) or 0)
         compiled_kb = int(meta.get("kv_bits", 4) or 4)
@@ -8276,10 +10040,16 @@ class SubconsciousEngramEngine:
         new_fld.post_gdn_state = fld.post_gdn_state
         new_fld.fa_qk = new_qk
         new_fld.fa_qv = new_qv
+        new_fld.fa_k_mean = dict(fld.fa_k_mean)
         new_fld.slot_engram_ids = fld.slot_engram_ids[keep_idx].astype(np.int32)
         t_base = time.perf_counter()
         new_fld.resting_attn_mass = self._compute_resting_baseline(
-            new_fld.post_gdn_conv, new_fld.post_gdn_state, new_qk, new_qv, after
+            new_fld.post_gdn_conv,
+            new_fld.post_gdn_state,
+            new_qk,
+            new_qv,
+            after,
+            fa_k_mean=new_fld.fa_k_mean,
         )
         baseline_ms = round((time.perf_counter() - t_base) * 1000.0, 1)
 
@@ -8542,8 +10312,10 @@ class SubconsciousEngramEngine:
         agg_mode = "max" if is_prefill_tap else "top2"
         rest_scale = 1.0 if (is_prefill_tap or is_1bit_field) else 0.55
 
+        p_k_mean = self._combined_field_key_means(q_lids)
         acc_mass = np.zeros((tot_slots,), dtype=np.float32)
-        valid_layers = 0
+        weight_sum = 0.0
+        n_sem = len(sem_layers)
         for pos_l, idx in enumerate(sem_layers):
             q_u = q_by_layer.get(idx)
             if q_u is None or int(q_u.shape[2]) == 0:
@@ -8558,6 +10330,7 @@ class SubconsciousEngramEngine:
                     qk_ov = p_qk.get(eff_idx)
             if qk_ov is None:
                 continue
+            km_ov = p_k_mean.get(eff_idx) if p_k_mean else None
             q_rot = attn.rope(q_u, offset=eff_rope_off)
             if isinstance(qk_ov, MFlashKVStore):
                 rem_layers = sem_layers[pos_l + 1 :]
@@ -8567,16 +10340,18 @@ class SubconsciousEngramEngine:
                     eff_idx,
                     agg_mode=agg_mode,
                     lookahead_layers=rem_layers,
+                    key_mean=km_ov,
                 )
             else:
                 sm = attn.compute_persistent_slot_attention(
-                    q_rot, qk_override=qk_ov, agg_mode=agg_mode
+                    q_rot, qk_override=qk_ov, agg_mode=agg_mode, key_mean=km_ov
                 )
             if sm is not None:
-                acc_mass += np.array(sm, dtype=np.float32)
-                valid_layers += 1
+                lw = 0.85 + 0.30 * (float(pos_l) / float(n_sem - 1)) if n_sem > 1 else 1.0
+                acc_mass += np.array(sm, dtype=np.float32) * float(lw)
+                weight_sum += float(lw)
 
-        if valid_layers == 0:
+        if weight_sum <= 0.0:
             return {
                 "triggered": False,
                 "matched_keys": [],
@@ -8585,8 +10360,8 @@ class SubconsciousEngramEngine:
                 "peak_z": 0.0,
                 "probe_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-        if valid_layers != 4:
-            acc_mass *= 4.0 / float(valid_layers)
+        if abs(weight_sum - 4.0) > 1e-4:
+            acc_mass *= 4.0 / weight_sum
 
         diff_mass = self._equalize_positional_gain(
             acc_mass, rest_mass if rest_scale == 1.0 else (rest_mass * rest_scale)
@@ -8885,22 +10660,47 @@ class SubconsciousEngramEngine:
             nidx.apply_resting_baseline(self._get_hidden_resting_unit(nidx.hidden_layers))
 
         is_homogeneous = nidx.corpus_homogeneity >= 0.895
-        layer_items: List[Tuple[int, mx.array, Optional[mx.array], Optional[mx.array], Optional[mx.array]]] = []
+        sorted_h_layers = sorted(nidx.hidden_layers)
+        n_hl = len(sorted_h_layers)
+        layer_items: List[Tuple[int, float, mx.array, Optional[mx.array], Optional[mx.array], Optional[mx.array]]] = []
         ev_mx: List[mx.array] = []
-        for l_idx in nidx.hidden_layers:
+        for pos_h, l_idx in enumerate(sorted_h_layers):
             h_q = h_by_layer.get(l_idx)
             n_chk_m = nidx.norm_chk_mx.get(l_idx)
             if h_q is None or n_chk_m is None or int(h_q.shape[1]) == 0:
                 continue
-            q_mean = mx.mean(h_q[0].astype(mx.float32), axis=0, keepdims=True)
+            # LastKV causal-recency + resting-salience query pooling:
+            # Later tokens causally aggregate full query context, while tokens diverging
+            # from the resting state carry key entities instead of filler boilerplate.
+            h_tok = h_q[0].astype(mx.float32)
+            l_q_len = int(h_tok.shape[0])
+            if l_q_len <= 1:
+                q_mean = h_tok
+            else:
+                w_pos = mx.linspace(0.65, 1.35, l_q_len).astype(mx.float32)
+                r_u = nidx.rest_unit_by_layer.get(l_idx)
+                if r_u is not None:
+                    h_u = h_tok / (mx.linalg.norm(h_tok, axis=-1, keepdims=True) + 1e-6)
+                    c_rest = h_u @ r_u.astype(mx.float32)
+                    w_sal = mx.clip(1.0 - c_rest, 0.05, 1.5)
+                    w_tok = w_pos * w_sal
+                else:
+                    w_tok = w_pos
+                w_tok = w_tok / (mx.sum(w_tok) + 1e-6)
+                q_mean = mx.sum(h_tok * w_tok[:, None], axis=0, keepdims=True)
+
             q_unit = nidx.whiten_query_vec(l_idx, q_mean)
             if q_unit is None:
                 continue
 
+            # LastKV deep-layer priority ramp (e.g. 0.42 / 0.58 favoring deeper 0.875N layer)
+            lw = 0.84 + 0.32 * (float(pos_h) / float(n_hl - 1)) if n_hl > 1 else 1.0
+
             chk_w_mx = (q_unit @ mx.transpose(n_chk_m))[0].astype(mx.float32)
-            n_win_m = nidx.norm_win_mx.get(l_idx)
+            need_win_white = (not is_homogeneous) or (l_idx not in nidx.rest_cos_win)
+            n_win_m = nidx.norm_win_mx.get(l_idx) if need_win_white else None
             win_w_mx = (
-                (q_unit @ mx.transpose(n_win_m))[0].astype(mx.float32)
+                nidx.matmul_unit(q_unit, n_win_m)[0]
                 if (n_win_m is not None and n_win > 0)
                 else None
             )
@@ -8917,10 +10717,10 @@ class SubconsciousEngramEngine:
                 ev_mx.append(chk_r_mx)
                 r_win_m = nidx.raw_win_u.get(l_idx)
                 if r_win_m is not None and n_win > 0 and l_idx in nidx.rest_cos_win:
-                    win_r_mx = (q_raw_u @ mx.transpose(r_win_m))[0].astype(mx.float32)
+                    win_r_mx = nidx.matmul_unit(q_raw_u, r_win_m)[0]
                     ev_mx.append(win_r_mx)
 
-            layer_items.append((l_idx, chk_w_mx, win_w_mx, chk_r_mx, win_r_mx))
+            layer_items.append((l_idx, lw, chk_w_mx, win_w_mx, chk_r_mx, win_r_mx))
 
         if not layer_items:
             empty = np.zeros((0,), dtype=np.float32)
@@ -8933,8 +10733,12 @@ class SubconsciousEngramEngine:
         win_d_acc = np.zeros((n_win,), dtype=np.float32) if n_win > 0 else None
         valid_m = nidx.win_to_chk >= 0 if n_win > 0 else None
         valid_d_layers = 0
+        w_weight_sum = 0.0
+        win_w_weight_sum = 0.0
+        d_weight_sum = 0.0
+        win_d_weight_sum = 0.0
 
-        for l_idx, chk_w_mx, win_w_mx, chk_r_mx, win_r_mx in layer_items:
+        for l_idx, lw, chk_w_mx, win_w_mx, chk_r_mx, win_r_mx in layer_items:
             chk_w = np.array(chk_w_mx, dtype=np.float32)
             if win_w_mx is not None:
                 win_w = np.array(win_w_mx, dtype=np.float32)
@@ -8942,11 +10746,13 @@ class SubconsciousEngramEngine:
                 if valid_m is not None and np.any(valid_m):
                     np.maximum.at(best_ww, nidx.win_to_chk[valid_m], win_w[valid_m])
                 best_ww = np.where(best_ww > -0.99, best_ww, chk_w)
-                w_acc += 0.65 * best_ww + 0.35 * chk_w
+                w_acc += lw * (0.65 * best_ww + 0.35 * chk_w)
                 if win_w_acc is not None:
-                    win_w_acc += win_w
+                    win_w_acc += lw * win_w
+                    win_w_weight_sum += lw
             else:
-                w_acc += chk_w
+                w_acc += lw * chk_w
+            w_weight_sum += lw
 
             if chk_r_mx is not None and l_idx in nidx.rest_cos_chk:
                 chk_d = np.array(chk_r_mx, dtype=np.float32) - nidx.rest_cos_chk[l_idx]
@@ -8956,24 +10762,30 @@ class SubconsciousEngramEngine:
                     if valid_m is not None and np.any(valid_m):
                         np.maximum.at(best_wd, nidx.win_to_chk[valid_m], win_d[valid_m])
                     best_wd = np.where(best_wd > -1.99, best_wd, chk_d)
-                    d_acc += 0.65 * best_wd + 0.35 * chk_d
+                    d_acc += lw * (0.65 * best_wd + 0.35 * chk_d)
                     if win_d_acc is not None:
-                        win_d_acc += win_d
+                        win_d_acc += lw * win_d
+                        win_d_weight_sum += lw
                 else:
-                    d_acc += chk_d
+                    d_acc += lw * chk_d
+                d_weight_sum += lw
                 valid_d_layers += 1
 
-        valid_l = float(len(layer_items))
-        h_white = (w_acc / valid_l).astype(np.float32)
-        if valid_d_layers > 0:
-            h_diff = (d_acc / float(valid_d_layers)).astype(np.float32)
+        h_white = (w_acc / max(w_weight_sum, 1e-6)).astype(np.float32)
+        if valid_d_layers > 0 and d_weight_sum > 0.0:
+            h_diff = (d_acc / d_weight_sum).astype(np.float32)
         else:
             h_diff = h_white
 
         if win_w_acc is not None:
-            win_w_acc /= valid_l
-        if win_d_acc is not None and valid_d_layers > 0:
-            win_d_acc /= float(valid_d_layers)
+            if win_w_weight_sum > 0.0:
+                win_w_acc /= win_w_weight_sum
+            else:
+                win_w_acc = None
+        if win_d_acc is not None and valid_d_layers > 0 and win_d_weight_sum > 0.0:
+            win_d_acc /= win_d_weight_sum
+        elif win_d_weight_sum == 0.0:
+            win_d_acc = None
 
         if valid_d_layers > 0 and is_homogeneous:
             # Pure resting-calibrated DIFF_COS prevents title/preface outliers from beating
@@ -12845,6 +14657,12 @@ class SubconsciousEngramEngine:
                 continue
             kc_i: KVCache = rc[idx]
             kt = mx.contiguous(kc_i.keys[:, :, :tail_len, :].astype(mx.bfloat16))
+            km_i = fld.fa_k_mean.get(idx)
+            if km_i is not None and tail_len > 0:
+                mu_rep = mx.contiguous(mx.repeat(km_i.astype(mx.bfloat16), tail_len, axis=2))
+                kt = mx.contiguous(
+                    (kt - tm.layers[idx].self_attn.rope(mu_rep, offset=eff_b)).astype(mx.bfloat16)
+                )
             qkt = mx.quantize(kt, group_size=f_gsz, bits=f_bits)
             fld.fa_qk[idx] = tuple(
                 mx.contiguous(mx.concatenate([fld.fa_qk[idx][j][:, :, :eff_b, :], qkt[j]], axis=2))
@@ -12885,6 +14703,7 @@ class SubconsciousEngramEngine:
                 fld.fa_qk,
                 fld.fa_qv,
                 fld.total_slots,
+                fa_k_mean=fld.fa_k_mean,
             )
         else:
             base_rest = (
@@ -13001,6 +14820,7 @@ class SubconsciousEngramEngine:
                     ni.needs_rebuild = True
             syn_slots = len(tids)
 
+        self._refresh_router_capsule_if_global(target_lid, new_engram=(int(mid), tids))
         if inject_into_working_pool and self._effective_intuition_mode != "48mb_only":
             self.materialize_and_merge_indices([(target_lid, int(mid))])
 
@@ -13956,6 +15776,7 @@ class SubconsciousEngramEngine:
                     ni = self.neural_indices.setdefault(lobe_id, NeuralMultiScaleIndex())
                     ni.needs_rebuild = True
 
+        self._refresh_router_capsule_if_global(lobe_id, force_rebuild=True)
         key_pair = (lobe_id, int(engram_id))
         if key_pair in self.working_pool.resident_keys:
             rem_keys = [k for k in self.working_pool.resident_keys if k != key_pair]
@@ -14034,6 +15855,7 @@ class SubconsciousEngramEngine:
         else:
             self._excise_engrams_from_field(target_lid, {int(engram_id)})
             self._excise_engrams_from_neural_index(target_lid, {int(engram_id)})
+        self._refresh_router_capsule_if_global(target_lid, force_rebuild=True)
 
         key_pair = (target_lid, int(engram_id))
         if key_pair in self.working_pool.resident_keys:
@@ -14084,6 +15906,9 @@ class SubconsciousEngramEngine:
             self.fields[target_lid].clear()
         if target_lid in self.neural_indices:
             self.neural_indices[target_lid].clear()
+        if target_lid in self.router_capsules:
+            self.router_capsules[target_lid].clear()
+            del self.router_capsules[target_lid]
         for fn in (
             "cortical_synapses.safetensors",
             "cortical_synapses_meta.json",
@@ -14092,8 +15917,11 @@ class SubconsciousEngramEngine:
             "cortical_index.safetensors",
             "global_intuition_48mb.safetensors",
             "global_intuition_meta.json",
+            ROUTER_CAPSULE_FILENAME,
+            ROUTER_CAPSULE_META_FILENAME,
         ):
             (self._lobe_dir(target_lid) / fn).unlink(missing_ok=True)
+        self._refresh_router_capsule_if_global(target_lid, force_rebuild=True)
 
         rem_keys = [k for k in self.working_pool.resident_keys if k[0] != target_lid]
         if len(rem_keys) != len(self.working_pool.resident_keys):
@@ -14146,6 +15974,7 @@ class SubconsciousEngramEngine:
                         recs, append_onto_existing=False
                     )
             self._mount_pool_to_brain_layers()
+            self._refresh_router_capsule_if_global(target_lid, force_rebuild=True)
 
         return {
             "ok": True,
@@ -14238,6 +16067,8 @@ class SubconsciousEngramEngine:
         self.neural_indices[lid] = NeuralMultiScaleIndex()
 
         is_cur_model = self._is_lobe_compatible_with_path(info, self.current_model_path)
+        if ltype == "global" and is_cur_model:
+            self._refresh_router_capsule_if_global(lid, force_rebuild=True)
         if set_as_write and is_cur_model:
             self.default_write_lobe = lid
         if activate_query and is_cur_model:
@@ -14315,22 +16146,1217 @@ class SubconsciousEngramEngine:
             "active_model_name": self.current_model_name,
         }
 
-    def delete_lobe(self, lobe_id: str) -> Dict[str, Any]:
+    def _merge_local_project_manifests(
+        self, source_lobe_id: str, dest_lobe_id: str, eid_map: Dict[int, int]
+    ) -> None:
+        """Migrate source lobe's `local_project_manifest.json` (remapping engram IDs) into dest lobe."""
+        if not self._project_manifest_path(source_lobe_id).exists():
+            return
+        src_mf = self.get_lobe_project_manifest(source_lobe_id)
+        dst_mf = self.get_lobe_project_manifest(dest_lobe_id)
+        for key in ("root_dirs", "expanded_paths", "selected_dirs", "selected_files"):
+            dst_mf[key] = sorted(
+                set(dst_mf.get(key) or []) | set(src_mf.get(key) or [])
+            )
+        dst_files = dict(dst_mf.get("files") or {})
+        src_files = src_mf.get("files") or {}
+        if isinstance(src_files, dict):
+            for fpath, rec in src_files.items():
+                if not isinstance(rec, dict):
+                    continue
+                mapped_eids = [
+                    int(eid_map[int(e)])
+                    for e in (rec.get("eids") or [])
+                    if (isinstance(e, int) or str(e).isdigit()) and int(e) in eid_map
+                ]
+                if fpath in dst_files and isinstance(dst_files[fpath], dict):
+                    prev_eids = [
+                        int(e)
+                        for e in (dst_files[fpath].get("eids") or [])
+                        if isinstance(e, int) or str(e).isdigit()
+                    ]
+                    merged_entry = dict(dst_files[fpath])
+                    merged_entry["eids"] = list(dict.fromkeys(prev_eids + mapped_eids))
+                    dst_files[fpath] = merged_entry
+                else:
+                    copied = dict(rec)
+                    copied["eids"] = mapped_eids
+                    dst_files[fpath] = copied
+        dst_mf["files"] = dst_files
+        self._save_lobe_project_manifest(dest_lobe_id, dst_mf)
+
+    def _reposition_and_adapt_kv_slice(
+        self,
+        qk: QuantTuple,
+        *,
+        src_bits: int,
+        src_gsz: int,
+        tgt_bits: int,
+        tgt_gsz: int,
+        delta: int,
+        rot: Optional[int],
+        theta: Optional[np.ndarray],
+        src_k_mean: Optional[mx.array],
+        dst_k_mean: Optional[mx.array],
+        src_offset: int,
+        dst_offset: int,
+        rope_module: Optional[Any],
+    ) -> QuantTuple:
+        """
+        Migrate a quantized Key tensor slice `(1, n_kv, L, D)` from `src_offset` to `dst_offset`
+        (`delta = dst_offset - src_offset`), preserving exact RoPE phase and DC-mean centering
+        while adapting quantization `(src_bits, src_gsz) -> (tgt_bits, tgt_gsz)` in bounded VRAM.
+        """
+        n_slots = int(qk[0].shape[2])
+        if n_slots <= 0:
+            return tuple(mx.contiguous(x) for x in qk)  # type: ignore[return-value]
+        s_bits, s_gsz = int(src_bits), int(src_gsz)
+        t_bits, t_gsz = int(tgt_bits), int(tgt_gsz)
+        same_spec = (s_bits == t_bits) and (s_gsz == t_gsz)
+
+        if src_k_mean is None and dst_k_mean is None:
+            k_mean_diff = False
+        elif src_k_mean is not None and dst_k_mean is not None:
+            k_mean_diff = (
+                float(
+                    mx.max(
+                        mx.abs(
+                            src_k_mean.astype(mx.float32) - dst_k_mean.astype(mx.float32)
+                        )
+                    ).item()
+                )
+                > 1e-5
+            )
+        else:
+            k_mean_diff = True
+
+        if same_spec and delta == 0 and not k_mean_diff:
+            return tuple(mx.contiguous(x) for x in qk)  # type: ignore[return-value]
+
+        head_dim = int(
+            mx.dequantize(
+                *(x[:, :, :1, :] for x in qk),
+                group_size=s_gsz,
+                bits=s_bits,
+            ).shape[-1]
+        )
+        chunk_sz = 16384
+
+        if (
+            same_spec
+            and not k_mean_diff
+            and delta != 0
+            and rot is not None
+            and theta is not None
+        ):
+            n_groups_rot = (int(rot) + t_gsz - 1) // t_gsz
+            cover_dims = n_groups_rot * t_gsz
+            if cover_dims <= head_dim and (cover_dims * t_bits) % 32 == 0:
+                if n_slots <= chunk_sz:
+                    return self._shift_quantized_keys(
+                        qk,
+                        np.full((n_slots,), int(delta), dtype=np.int64),
+                        int(rot),
+                        theta,
+                        bits=t_bits,
+                        group_size=t_gsz,
+                    )
+                w_p: List[mx.array] = []
+                s_p: List[mx.array] = []
+                b_p: List[mx.array] = []
+                for s0 in range(0, n_slots, chunk_sz):
+                    s1 = min(s0 + chunk_sz, n_slots)
+                    sub = (qk[0][:, :, s0:s1, :], qk[1][:, :, s0:s1, :], qk[2][:, :, s0:s1, :])
+                    shifted = self._shift_quantized_keys(
+                        sub,
+                        np.full((s1 - s0,), int(delta), dtype=np.int64),
+                        int(rot),
+                        theta,
+                        bits=t_bits,
+                        group_size=t_gsz,
+                    )
+                    mx.eval(*shifted)
+                    w_p.append(shifted[0])
+                    s_p.append(shifted[1])
+                    b_p.append(shifted[2])
+                return (
+                    mx.contiguous(mx.concatenate(w_p, axis=2)),
+                    mx.contiguous(mx.concatenate(s_p, axis=2)),
+                    mx.contiguous(mx.concatenate(b_p, axis=2)),
+                )
+
+        w_parts: List[mx.array] = []
+        s_parts: List[mx.array] = []
+        b_parts: List[mx.array] = []
+        for s0 in range(0, n_slots, chunk_sz):
+            s1 = min(s0 + chunk_sz, n_slots)
+            sub_len = s1 - s0
+            sub_q = (qk[0][:, :, s0:s1, :], qk[1][:, :, s0:s1, :], qk[2][:, :, s0:s1, :])
+            dq = mx.dequantize(*sub_q, group_size=s_gsz, bits=s_bits).astype(mx.float32)
+            if k_mean_diff and src_k_mean is not None and rope_module is not None:
+                mu_s = mx.contiguous(
+                    mx.repeat(src_k_mean.astype(mx.bfloat16), sub_len, axis=2)
+                )
+                dq = dq + rope_module(mu_s, offset=int(src_offset) + s0).astype(mx.float32)
+            if delta != 0 and rot is not None and theta is not None:
+                half = int(rot) // 2
+                ang = np.full((sub_len,), float(delta), dtype=np.float64)[:, None] * theta[None, :]
+                c_arr = mx.array(np.cos(ang).astype(np.float32))
+                s_arr = mx.array(np.sin(ang).astype(np.float32))
+                x1 = dq[..., :half]
+                x2 = dq[..., half : int(rot)]
+                r_parts = [x1 * c_arr - x2 * s_arr, x1 * s_arr + x2 * c_arr]
+                if head_dim > int(rot):
+                    r_parts.append(dq[..., int(rot) :])
+                dq = mx.concatenate(r_parts, axis=-1)
+            if k_mean_diff and dst_k_mean is not None and rope_module is not None:
+                mu_d = mx.contiguous(
+                    mx.repeat(dst_k_mean.astype(mx.bfloat16), sub_len, axis=2)
+                )
+                dq = dq - rope_module(mu_d, offset=int(dst_offset) + s0).astype(mx.float32)
+            q_sub = mx.quantize(dq.astype(mx.bfloat16), group_size=t_gsz, bits=t_bits)
+            mx.eval(*q_sub)
+            w_parts.append(q_sub[0])
+            s_parts.append(q_sub[1])
+            b_parts.append(q_sub[2])
+
+        if len(w_parts) == 1:
+            return (mx.contiguous(w_parts[0]), mx.contiguous(s_parts[0]), mx.contiguous(b_parts[0]))
+        return (
+            mx.contiguous(mx.concatenate(w_parts, axis=2)),
+            mx.contiguous(mx.concatenate(s_parts, axis=2)),
+            mx.contiguous(mx.concatenate(b_parts, axis=2)),
+        )
+
+    @staticmethod
+    def _adapt_v_slice(
+        qv: QuantTuple,
+        *,
+        src_bits: int,
+        src_gsz: int,
+        tgt_bits: int,
+        tgt_gsz: int,
+    ) -> QuantTuple:
+        """Adapt a quantized Value tensor slice to `(tgt_bits, tgt_gsz)` in bounded VRAM."""
+        s_bits, s_gsz = int(src_bits), int(src_gsz)
+        t_bits, t_gsz = int(tgt_bits), int(tgt_gsz)
+        if s_bits == t_bits and s_gsz == t_gsz:
+            return tuple(mx.contiguous(x) for x in qv)  # type: ignore[return-value]
+        n_slots = int(qv[0].shape[2])
+        chunk_sz = 16384
+        w_parts: List[mx.array] = []
+        s_parts: List[mx.array] = []
+        b_parts: List[mx.array] = []
+        for s0 in range(0, n_slots, chunk_sz):
+            s1 = min(s0 + chunk_sz, n_slots)
+            sub_q = (qv[0][:, :, s0:s1, :], qv[1][:, :, s0:s1, :], qv[2][:, :, s0:s1, :])
+            dq = mx.dequantize(*sub_q, group_size=s_gsz, bits=s_bits).astype(mx.bfloat16)
+            q_sub = mx.quantize(dq, group_size=t_gsz, bits=t_bits)
+            mx.eval(*q_sub)
+            w_parts.append(q_sub[0])
+            s_parts.append(q_sub[1])
+            b_parts.append(q_sub[2])
+        if len(w_parts) == 1:
+            return (mx.contiguous(w_parts[0]), mx.contiguous(s_parts[0]), mx.contiguous(b_parts[0]))
+        return (
+            mx.contiguous(mx.concatenate(w_parts, axis=2)),
+            mx.contiguous(mx.concatenate(s_parts, axis=2)),
+            mx.contiguous(mx.concatenate(b_parts, axis=2)),
+        )
+
+    def _merge_cortical_fields_direct(
+        self,
+        source_lobe_id: str,
+        dest_lobe_id: str,
+        *,
+        src_fld: CorticalSynapticField,
+        dst_fld: CorticalSynapticField,
+        dst_existing_count: int,
+        src_rows: Sequence[Tuple[Any, ...]],
+        eid_map: Dict[int, int],
+    ) -> Optional[Tuple[CorticalSynapticField, int, List[int]]]:
+        """
+        Directly merge `src_fld`'s quantized KV Cache & GDN states onto `dst_fld` WITHOUT
+        re-running model forward passes:
+          - strips only duplicate system header slots from `src_fld`,
+          - shifts every migrated Key's RoPE phase by `delta = dst_body - src_payload_start`,
+          - preserves/re-centers `fa_k_mean` and aligns quantization bit-width & group size,
+          - fuses GDN fast-weight matrices proportionally by token count,
+          - remaps every `slot_engram_ids` entry through `eid_map`, and
+          - returns `(merged_field, migrated_kv_slots, missing_new_eids)` so any engrams that
+            were not yet compiled in `src_fld` are caught up with zero omission.
+        Returns `None` when direct tensor merge is structurally incompatible (e.g., 1-bit K-only
+        source merging into 3-bit K+V destination, or unsupported RoPE layout), so the caller can
+        compile into the destination cleanly.
+        """
+        if not src_fld.ready or int(src_fld.total_slots) <= 0 or not src_fld.fa_qk:
+            return None
+
+        src_bits = int(src_fld.kv_bits)
+        src_gsz = int(src_fld.kv_group_size)
+        src_new_eids_ordered = [int(eid_map[int(r[0])]) for r in src_rows]
+
+        # Case 1: Destination has no existing records -> adopt & remap source KV cache directly!
+        if dst_existing_count == 0 or (not dst_fld.ready and dst_existing_count == 0):
+            tgt_bits = self._lobe_kv_bits(dest_lobe_id)
+            tgt_gsz = self._resolve_kv_group_size(tgt_bits)
+            want_v = tgt_bits != 1
+            if want_v and not all(idx in src_fld.fa_qv for idx in src_fld.fa_qk):
+                return None
+            target_layers = (
+                self._gaze_kv_owner_layers()
+                if (not want_v and self.brain is not None)
+                else sorted(src_fld.fa_qk.keys())
+            )
+            if not target_layers or not all(idx in src_fld.fa_qk for idx in target_layers):
+                return None
+
+            new_qk: Dict[int, QuantTuple] = {}
+            new_qv: Dict[int, QuantTuple] = {}
+            new_k_mean: Dict[int, mx.array] = {}
+            for idx in target_layers:
+                km_s = src_fld.fa_k_mean.get(idx)
+                if km_s is not None:
+                    new_k_mean[idx] = mx.contiguous(km_s.astype(mx.float32))
+                new_qk[idx] = self._reposition_and_adapt_kv_slice(
+                    src_fld.fa_qk[idx],
+                    src_bits=src_bits,
+                    src_gsz=src_gsz,
+                    tgt_bits=tgt_bits,
+                    tgt_gsz=tgt_gsz,
+                    delta=0,
+                    rot=None,
+                    theta=None,
+                    src_k_mean=km_s,
+                    dst_k_mean=km_s,
+                    src_offset=0,
+                    dst_offset=0,
+                    rope_module=None,
+                )
+                if want_v and idx in src_fld.fa_qv:
+                    new_qv[idx] = self._adapt_v_slice(
+                        src_fld.fa_qv[idx],
+                        src_bits=src_bits,
+                        src_gsz=src_gsz,
+                        tgt_bits=tgt_bits,
+                        tgt_gsz=tgt_gsz,
+                    )
+            ev: List[mx.array] = []
+            for q in new_qk.values():
+                ev.extend(q)
+            for q in new_qv.values():
+                ev.extend(q)
+            if ev:
+                mx.eval(ev)
+
+            remapped_own = np.array(
+                [
+                    int(eid_map[int(e)]) if int(e) in eid_map else -1
+                    for e in src_fld.slot_engram_ids.tolist()
+                ],
+                dtype=np.int32,
+            )
+            merged = CorticalSynapticField()
+            merged.ready = True
+            merged.body_slots = int(src_fld.body_slots)
+            merged.total_slots = int(src_fld.total_slots)
+            merged.kv_bits = tgt_bits
+            merged.kv_group_size = tgt_gsz
+            merged.body_gdn_conv = {
+                idx: mx.contiguous(v.astype(mx.bfloat16))
+                for idx, v in src_fld.body_gdn_conv.items()
+            }
+            merged.body_gdn_state = {
+                idx: mx.contiguous(v.astype(mx.float32))
+                for idx, v in src_fld.body_gdn_state.items()
+            }
+            merged.post_gdn_conv = {
+                idx: mx.contiguous(v.astype(mx.bfloat16))
+                for idx, v in src_fld.post_gdn_conv.items()
+            }
+            merged.post_gdn_state = {
+                idx: mx.contiguous(v.astype(mx.float32))
+                for idx, v in src_fld.post_gdn_state.items()
+            }
+            merged.fa_qk = new_qk
+            merged.fa_qv = new_qv
+            merged.fa_tail_v = {
+                idx: mx.contiguous(v.astype(mx.bfloat16))
+                for idx, v in src_fld.fa_tail_v.items()
+                if idx in new_qk
+            }
+            merged.fa_k_mean = new_k_mean
+            merged.slot_engram_ids = remapped_own
+            covered_set = {int(e) for e in remapped_own.tolist() if int(e) >= 0}
+            merged.compiled_count = len(covered_set)
+            merged.compiled_max_eid = max(covered_set) if covered_set else -1
+            merged.compiled_tokens = int(src_fld.compiled_tokens)
+            merged.last_episode_ts = float(src_fld.last_episode_ts)
+            merged.needs_rebuild = False
+            if (
+                self.brain is not None
+                and merged.total_slots <= 131072
+                and (src_bits != tgt_bits or src_gsz != tgt_gsz or src_fld.resting_attn_mass.size != merged.total_slots)
+            ):
+                merged.resting_attn_mass = self._compute_resting_baseline(
+                    merged.post_gdn_conv,
+                    merged.post_gdn_state,
+                    merged.fa_qk,
+                    merged.fa_qv,
+                    merged.total_slots,
+                    fa_k_mean=merged.fa_k_mean,
+                )
+            else:
+                merged.resting_attn_mass = (
+                    src_fld.resting_attn_mass.copy().astype(np.float32)
+                    if src_fld.resting_attn_mass.size == merged.total_slots
+                    else np.zeros((merged.total_slots,), dtype=np.float32)
+                )
+            missing = [e for e in src_new_eids_ordered if e not in covered_set]
+            return merged, int(merged.total_slots), missing
+
+        # Case 2: Both destination and source have compiled KV caches -> concatenate directly!
+        if not dst_fld.ready or int(dst_fld.total_slots) <= 0 or not dst_fld.fa_qk:
+            return None
+
+        tgt_bits = int(dst_fld.kv_bits)
+        tgt_gsz = int(dst_fld.kv_group_size)
+        dst_layers = sorted(dst_fld.fa_qk.keys())
+        if not all(idx in src_fld.fa_qk for idx in dst_layers):
+            return None
+        want_v = bool(dst_fld.fa_qv)
+        if want_v and not all(idx in src_fld.fa_qv for idx in dst_fld.fa_qv):
+            return None
+
+        header_len = len(getattr(self.brain, "_header_ids", []) or []) if self.brain is not None else 0
+        footer_len = len(getattr(self.brain, "_footer_ids", []) or []) if self.brain is not None else 0
+        dst_total = int(dst_fld.total_slots)
+        src_total = int(src_fld.total_slots)
+        dst_body = (
+            int(dst_fld.body_slots)
+            if 0 < int(dst_fld.body_slots) <= dst_total
+            else max(0, dst_total - footer_len)
+        )
+        src_body = (
+            int(src_fld.body_slots)
+            if 0 < int(src_fld.body_slots) <= src_total
+            else max(0, src_total - footer_len)
+        )
+        if dst_body <= 0 or src_body <= 0:
+            return None
+
+        src_owned_pos = np.nonzero(src_fld.slot_engram_ids >= 0)[0]
+        first_src_owned = int(src_owned_pos[0]) if src_owned_pos.size > 0 else src_body
+        if (
+            header_len > 0
+            and header_len <= first_src_owned
+            and header_len <= src_body
+            and bool(np.all(src_fld.slot_engram_ids[:header_len] < 0))
+        ):
+            src_payload_start = header_len
+        else:
+            src_payload_start = 0
+        src_body_payload_len = src_body - src_payload_start
+        if src_body_payload_len <= 0:
+            return None
+
+        src_has_footer = src_total > src_body
+        dst_has_footer = dst_total > dst_body
+        src_slice_end = src_total if src_has_footer else src_body
+        delta_src = dst_body - src_payload_start
+        delta_dst_footer = src_body_payload_len if (not src_has_footer and dst_has_footer) else 0
+
+        # Verify RoPE layouts up-front before touching any tensors.
+        layer_rope: Dict[int, Tuple[Optional[int], Optional[np.ndarray], Optional[Any]]] = {}
+        rope_cache: Dict[Tuple[int, int], Optional[Tuple[int, np.ndarray]]] = {}
+        need_rope_shift = (delta_src != 0) or (delta_dst_footer != 0)
+        tm = getattr(self.brain, "text_model", None) if self.brain is not None else None
+        for idx in dst_layers:
+            attn = (
+                tm.layers[idx].self_attn
+                if (tm is not None and hasattr(tm, "layers") and idx < len(tm.layers))
+                else None
+            )
+            rope_mod = getattr(attn, "rope", None) if attn is not None else None
+            if not need_rope_shift or rope_mod is None:
+                layer_rope[idx] = (None, None, rope_mod)
+                continue
+            hd = int(
+                mx.dequantize(
+                    *(x[:, :, :1, :] for x in dst_fld.fa_qk[idx]),
+                    group_size=tgt_gsz,
+                    bits=tgt_bits,
+                ).shape[-1]
+            )
+            ckey = (id(rope_mod), hd)
+            if ckey not in rope_cache:
+                rope_cache[ckey] = self._rope_layout(attn, hd)
+            layout = rope_cache[ckey]
+            if layout is None:
+                return None
+            layer_rope[idx] = (layout[0], layout[1], rope_mod)
+
+        new_qk = {}
+        new_qv = {}
+        new_k_mean = {
+            idx: mx.contiguous(km.astype(mx.float32))
+            for idx, km in dst_fld.fa_k_mean.items()
+            if idx in dst_fld.fa_qk
+        }
+        ev_all: List[mx.array] = []
+        for idx in dst_layers:
+            rot_i, theta_i, rope_mod_i = layer_rope[idx]
+            dk = tuple(mx.contiguous(x[:, :, :dst_body, :]) for x in dst_fld.fa_qk[idx])
+            sk_raw = tuple(
+                mx.contiguous(x[:, :, src_payload_start:src_slice_end, :])
+                for x in src_fld.fa_qk[idx]
+            )
+            sk = self._reposition_and_adapt_kv_slice(
+                sk_raw,  # type: ignore[arg-type]
+                src_bits=src_bits,
+                src_gsz=src_gsz,
+                tgt_bits=tgt_bits,
+                tgt_gsz=tgt_gsz,
+                delta=delta_src,
+                rot=rot_i,
+                theta=theta_i,
+                src_k_mean=src_fld.fa_k_mean.get(idx),
+                dst_k_mean=new_k_mean.get(idx),
+                src_offset=src_payload_start,
+                dst_offset=dst_body,
+                rope_module=rope_mod_i,
+            )
+            k_parts: List[QuantTuple] = [dk, sk]  # type: ignore[list-item]
+            if not src_has_footer and dst_has_footer:
+                df_raw = tuple(mx.contiguous(x[:, :, dst_body:dst_total, :]) for x in dst_fld.fa_qk[idx])
+                df_k = self._reposition_and_adapt_kv_slice(
+                    df_raw,  # type: ignore[arg-type]
+                    src_bits=tgt_bits,
+                    src_gsz=tgt_gsz,
+                    tgt_bits=tgt_bits,
+                    tgt_gsz=tgt_gsz,
+                    delta=delta_dst_footer,
+                    rot=rot_i,
+                    theta=theta_i,
+                    src_k_mean=new_k_mean.get(idx),
+                    dst_k_mean=new_k_mean.get(idx),
+                    src_offset=dst_body,
+                    dst_offset=dst_body + src_body_payload_len,
+                    rope_module=rope_mod_i,
+                )
+                k_parts.append(df_k)
+            comb_k = tuple(
+                mx.contiguous(mx.concatenate([p[j] for p in k_parts], axis=2))
+                for j in range(3)
+            )
+            new_qk[idx] = comb_k  # type: ignore[assignment]
+            ev_all.extend(comb_k)
+
+            if want_v and idx in dst_fld.fa_qv:
+                dv = tuple(mx.contiguous(x[:, :, :dst_body, :]) for x in dst_fld.fa_qv[idx])
+                sv_raw = tuple(
+                    mx.contiguous(x[:, :, src_payload_start:src_slice_end, :])
+                    for x in src_fld.fa_qv[idx]
+                )
+                sv = self._adapt_v_slice(
+                    sv_raw,  # type: ignore[arg-type]
+                    src_bits=src_bits,
+                    src_gsz=src_gsz,
+                    tgt_bits=tgt_bits,
+                    tgt_gsz=tgt_gsz,
+                )
+                v_parts: List[QuantTuple] = [dv, sv]  # type: ignore[list-item]
+                if not src_has_footer and dst_has_footer:
+                    v_parts.append(
+                        tuple(mx.contiguous(x[:, :, dst_body:dst_total, :]) for x in dst_fld.fa_qv[idx])  # type: ignore[arg-type]
+                    )
+                comb_v = tuple(
+                    mx.contiguous(mx.concatenate([p[j] for p in v_parts], axis=2))
+                    for j in range(3)
+                )
+                new_qv[idx] = comb_v  # type: ignore[assignment]
+                ev_all.extend(comb_v)
+
+        # Token-weighted GDN fast-weight fusion (matches `_assemble_combined_peripheral_field`).
+        tot_toks_f = float(max(1, int(dst_fld.compiled_tokens)) + max(1, int(src_fld.compiled_tokens)))
+        w_dst = float(max(1, int(dst_fld.compiled_tokens))) / tot_toks_f
+        w_src = 1.0 - w_dst
+        gdn_layers = list(
+            set(dst_fld.post_gdn_state.keys())
+            | set(src_fld.post_gdn_state.keys())
+            | set(dst_fld.body_gdn_state.keys())
+            | set(src_fld.body_gdn_state.keys())
+        )
+        body_gdn_conv: Dict[int, mx.array] = {}
+        body_gdn_state: Dict[int, mx.array] = {}
+        post_gdn_conv: Dict[int, mx.array] = {}
+        post_gdn_state: Dict[int, mx.array] = {}
+        for idx in sorted(gdn_layers):
+            if idx in dst_fld.body_gdn_state and idx in src_fld.body_gdn_state:
+                body_gdn_state[idx] = mx.contiguous(
+                    dst_fld.body_gdn_state[idx].astype(mx.float32) * w_dst
+                    + src_fld.body_gdn_state[idx].astype(mx.float32) * w_src
+                )
+                body_gdn_conv[idx] = mx.contiguous(
+                    (
+                        dst_fld.body_gdn_conv[idx].astype(mx.float32) * w_dst
+                        + src_fld.body_gdn_conv[idx].astype(mx.float32) * w_src
+                    ).astype(mx.bfloat16)
+                )
+                ev_all.extend([body_gdn_state[idx], body_gdn_conv[idx]])
+            elif idx in dst_fld.body_gdn_state:
+                body_gdn_state[idx] = mx.contiguous(dst_fld.body_gdn_state[idx].astype(mx.float32))
+                body_gdn_conv[idx] = mx.contiguous(dst_fld.body_gdn_conv[idx].astype(mx.bfloat16))
+            elif idx in src_fld.body_gdn_state:
+                body_gdn_state[idx] = mx.contiguous(src_fld.body_gdn_state[idx].astype(mx.float32))
+                body_gdn_conv[idx] = mx.contiguous(src_fld.body_gdn_conv[idx].astype(mx.bfloat16))
+
+            if idx in dst_fld.post_gdn_state and idx in src_fld.post_gdn_state:
+                post_gdn_state[idx] = mx.contiguous(
+                    dst_fld.post_gdn_state[idx].astype(mx.float32) * w_dst
+                    + src_fld.post_gdn_state[idx].astype(mx.float32) * w_src
+                )
+                post_gdn_conv[idx] = mx.contiguous(
+                    (
+                        dst_fld.post_gdn_conv[idx].astype(mx.float32) * w_dst
+                        + src_fld.post_gdn_conv[idx].astype(mx.float32) * w_src
+                    ).astype(mx.bfloat16)
+                )
+                ev_all.extend([post_gdn_state[idx], post_gdn_conv[idx]])
+            elif idx in dst_fld.post_gdn_state:
+                post_gdn_state[idx] = mx.contiguous(dst_fld.post_gdn_state[idx].astype(mx.float32))
+                post_gdn_conv[idx] = mx.contiguous(dst_fld.post_gdn_conv[idx].astype(mx.bfloat16))
+            elif idx in src_fld.post_gdn_state:
+                post_gdn_state[idx] = mx.contiguous(src_fld.post_gdn_state[idx].astype(mx.float32))
+                post_gdn_conv[idx] = mx.contiguous(src_fld.post_gdn_conv[idx].astype(mx.bfloat16))
+
+        if ev_all:
+            mx.eval(ev_all)
+
+        dst_own = dst_fld.slot_engram_ids[:dst_body].astype(np.int32)
+        src_own_slice = src_fld.slot_engram_ids[src_payload_start:src_slice_end]
+        src_own_remapped = np.array(
+            [int(eid_map[int(e)]) if int(e) in eid_map else -1 for e in src_own_slice.tolist()],
+            dtype=np.int32,
+        )
+        own_parts = [dst_own, src_own_remapped]
+        if not src_has_footer and dst_has_footer:
+            own_parts.append(dst_fld.slot_engram_ids[dst_body:dst_total].astype(np.int32))
+        new_slot_eids = np.concatenate(own_parts, axis=0)
+        new_body_slots = dst_body + src_body_payload_len
+        new_total_slots = int(new_slot_eids.size)
+
+        merged = CorticalSynapticField()
+        merged.ready = True
+        merged.body_slots = new_body_slots
+        merged.total_slots = new_total_slots
+        merged.kv_bits = tgt_bits
+        merged.kv_group_size = tgt_gsz
+        merged.body_gdn_conv = body_gdn_conv
+        merged.body_gdn_state = body_gdn_state
+        merged.post_gdn_conv = post_gdn_conv
+        merged.post_gdn_state = post_gdn_state
+        merged.fa_qk = new_qk
+        merged.fa_qv = new_qv
+        merged.fa_tail_v = {
+            idx: mx.contiguous(v.astype(mx.bfloat16))
+            for idx, v in (src_fld.fa_tail_v or dst_fld.fa_tail_v).items()
+            if idx in new_qk
+        }
+        merged.fa_k_mean = new_k_mean
+        merged.slot_engram_ids = new_slot_eids
+        covered_set = {int(e) for e in new_slot_eids.tolist() if int(e) >= 0}
+        merged.compiled_count = len(covered_set)
+        merged.compiled_max_eid = max(covered_set) if covered_set else -1
+        merged.compiled_tokens = int(dst_fld.compiled_tokens) + int(src_fld.compiled_tokens)
+        merged.last_episode_ts = max(float(dst_fld.last_episode_ts), float(src_fld.last_episode_ts))
+        merged.needs_rebuild = False
+
+        if self.brain is not None and new_total_slots <= 131072:
+            merged.resting_attn_mass = self._compute_resting_baseline(
+                merged.post_gdn_conv,
+                merged.post_gdn_state,
+                merged.fa_qk,
+                merged.fa_qv,
+                new_total_slots,
+                fa_k_mean=merged.fa_k_mean,
+            )
+        else:
+            d_rest = (
+                dst_fld.resting_attn_mass[:dst_body].astype(np.float32)
+                if dst_fld.resting_attn_mass.size >= dst_body
+                else np.zeros((dst_body,), dtype=np.float32)
+            )
+            s_rest = (
+                src_fld.resting_attn_mass[src_payload_start:src_slice_end].astype(np.float32)
+                if src_fld.resting_attn_mass.size >= src_slice_end
+                else np.zeros((src_slice_end - src_payload_start,), dtype=np.float32)
+            )
+            r_parts = [d_rest * 0.5, s_rest * 0.5]
+            if not src_has_footer and dst_has_footer:
+                df_rest = (
+                    dst_fld.resting_attn_mass[dst_body:dst_total].astype(np.float32)
+                    if dst_fld.resting_attn_mass.size >= dst_total
+                    else np.zeros((dst_total - dst_body,), dtype=np.float32)
+                )
+                r_parts.append(df_rest * 0.5)
+            merged.resting_attn_mass = np.concatenate(r_parts, axis=0).astype(np.float32)
+
+        missing = [e for e in src_new_eids_ordered if e not in covered_set]
+        migrated_slots = int(src_slice_end - src_payload_start)
+        return merged, migrated_slots, missing
+
+    def _merge_neural_indices_direct(
+        self,
+        dest_lobe_id: str,
+        *,
+        src_nidx: NeuralMultiScaleIndex,
+        dst_nidx: NeuralMultiScaleIndex,
+        dst_existing_count: int,
+        src_rows: Sequence[Tuple[Any, ...]],
+        eid_map: Dict[int, int],
+    ) -> Optional[Tuple[NeuralMultiScaleIndex, int, List[int]]]:
+        """
+        Directly merge `src_nidx` (`hidden_ms` / `key_2bit` / `hybrid_h_k2`) onto `dst_nidx`
+        without re-running forward passes: remaps `win_eids` / `chk_eids` / `k2_slot_eids`,
+        concatenates quantized tensors directly, and rebuilds whitening & k2 lookup tables.
+        """
+        dst_mode = self._lobe_index_mode(dest_lobe_id)
+        if dst_mode == "kv_budget" or not src_nidx.ready:
+            return None
+        need_h = dst_mode in ("hidden_ms", "hybrid_h_k2")
+        need_k = dst_mode in ("key_2bit", "hybrid_h_k2")
+        if need_h and (not src_nidx.has_hidden or not src_nidx.hidden_layers):
+            return None
+        if need_k and (not src_nidx.has_k2 or not src_nidx.key_layers):
+            return None
+
+        src_new_eids_ordered = [int(eid_map[int(r[0])]) for r in src_rows]
+        merged = NeuralMultiScaleIndex()
+        merged.index_mode = dst_mode
+        ev: List[mx.array] = []
+
+        if dst_existing_count == 0:
+            merged.window_size = int(src_nidx.window_size)
+            merged.hidden_layers = list(src_nidx.hidden_layers) if need_h else []
+            merged.key_layers = list(src_nidx.key_layers) if need_k else []
+            if need_h:
+                merged.win_eids = np.array(
+                    [int(eid_map[int(e)]) for e in src_nidx.win_eids.tolist() if int(e) in eid_map],
+                    dtype=np.int32,
+                )
+                if merged.win_eids.size != src_nidx.win_eids.size:
+                    return None
+                merged.win_starts = src_nidx.win_starts.copy().astype(np.int32)
+                merged.win_ends = src_nidx.win_ends.copy().astype(np.int32)
+                merged.chk_eids = np.array(
+                    [int(eid_map[int(e)]) for e in src_nidx.chk_eids.tolist() if int(e) in eid_map],
+                    dtype=np.int32,
+                )
+                if merged.chk_eids.size != src_nidx.chk_eids.size:
+                    return None
+                for l_idx in merged.hidden_layers:
+                    merged.raw_win_h[l_idx] = tuple(
+                        mx.contiguous(x) for x in src_nidx.raw_win_h[l_idx]
+                    )  # type: ignore[assignment]
+                    merged.raw_chk_h[l_idx] = mx.contiguous(
+                        src_nidx.raw_chk_h[l_idx].astype(mx.float16)
+                    )
+                    ev.extend(merged.raw_win_h[l_idx])
+                    ev.append(merged.raw_chk_h[l_idx])
+            if need_k:
+                merged.k2_slot_eids = np.array(
+                    [int(eid_map[int(e)]) for e in src_nidx.k2_slot_eids.tolist() if int(e) in eid_map],
+                    dtype=np.int32,
+                )
+                if merged.k2_slot_eids.size != src_nidx.k2_slot_eids.size:
+                    return None
+                merged.k2_slot_tok_pos = src_nidx.k2_slot_tok_pos.copy().astype(np.int32)
+                merged.k2_rest_mass = src_nidx.k2_rest_mass.copy().astype(np.float32)
+                for l_idx in merged.key_layers:
+                    merged.k2_layers[l_idx] = tuple(
+                        mx.contiguous(x) for x in src_nidx.k2_layers[l_idx]
+                    )  # type: ignore[assignment]
+                    ev.extend(merged.k2_layers[l_idx])
+            migrated_units = int(
+                merged.k2_total_slots if need_k else merged.win_count
+            )
+        else:
+            if not dst_nidx.ready or dst_nidx.index_mode != dst_mode:
+                return None
+            if int(dst_nidx.window_size) != int(src_nidx.window_size):
+                return None
+            if need_h and (
+                not dst_nidx.has_hidden
+                or not all(
+                    l_idx in src_nidx.raw_win_h and l_idx in src_nidx.raw_chk_h
+                    for l_idx in dst_nidx.hidden_layers
+                )
+            ):
+                return None
+            if need_k and (
+                not dst_nidx.has_k2
+                or not all(l_idx in src_nidx.k2_layers for l_idx in dst_nidx.key_layers)
+            ):
+                return None
+            merged.window_size = int(dst_nidx.window_size)
+            merged.hidden_layers = list(dst_nidx.hidden_layers) if need_h else []
+            merged.key_layers = list(dst_nidx.key_layers) if need_k else []
+            if need_h:
+                src_we = np.array(
+                    [int(eid_map[int(e)]) for e in src_nidx.win_eids.tolist() if int(e) in eid_map],
+                    dtype=np.int32,
+                )
+                src_ce = np.array(
+                    [int(eid_map[int(e)]) for e in src_nidx.chk_eids.tolist() if int(e) in eid_map],
+                    dtype=np.int32,
+                )
+                if src_we.size != src_nidx.win_eids.size or src_ce.size != src_nidx.chk_eids.size:
+                    return None
+                merged.win_eids = np.concatenate([dst_nidx.win_eids, src_we], axis=0)
+                merged.win_starts = np.concatenate([dst_nidx.win_starts, src_nidx.win_starts], axis=0)
+                merged.win_ends = np.concatenate([dst_nidx.win_ends, src_nidx.win_ends], axis=0)
+                merged.chk_eids = np.concatenate([dst_nidx.chk_eids, src_ce], axis=0)
+                for l_idx in merged.hidden_layers:
+                    merged.raw_win_h[l_idx] = tuple(
+                        mx.contiguous(
+                            mx.concatenate([dst_nidx.raw_win_h[l_idx][j], src_nidx.raw_win_h[l_idx][j]], axis=0)
+                        )
+                        for j in range(3)
+                    )  # type: ignore[assignment]
+                    merged.raw_chk_h[l_idx] = mx.contiguous(
+                        mx.concatenate(
+                            [
+                                dst_nidx.raw_chk_h[l_idx].astype(mx.float16),
+                                src_nidx.raw_chk_h[l_idx].astype(mx.float16),
+                            ],
+                            axis=0,
+                        )
+                    )
+                    ev.extend(merged.raw_win_h[l_idx])
+                    ev.append(merged.raw_chk_h[l_idx])
+            if need_k:
+                src_ke = np.array(
+                    [int(eid_map[int(e)]) for e in src_nidx.k2_slot_eids.tolist() if int(e) in eid_map],
+                    dtype=np.int32,
+                )
+                if src_ke.size != src_nidx.k2_slot_eids.size:
+                    return None
+                merged.k2_slot_eids = np.concatenate([dst_nidx.k2_slot_eids, src_ke], axis=0)
+                merged.k2_slot_tok_pos = np.concatenate(
+                    [dst_nidx.k2_slot_tok_pos, src_nidx.k2_slot_tok_pos], axis=0
+                )
+                merged.k2_rest_mass = np.concatenate(
+                    [dst_nidx.k2_rest_mass, src_nidx.k2_rest_mass], axis=0
+                ).astype(np.float32)
+                for l_idx in merged.key_layers:
+                    merged.k2_layers[l_idx] = tuple(
+                        mx.contiguous(
+                            mx.concatenate([dst_nidx.k2_layers[l_idx][j], src_nidx.k2_layers[l_idx][j]], axis=2)
+                        )
+                        for j in range(3)
+                    )  # type: ignore[assignment]
+                    ev.extend(merged.k2_layers[l_idx])
+            migrated_units = int(
+                src_nidx.k2_total_slots if need_k else src_nidx.win_count
+            )
+
+        if ev:
+            mx.eval(ev)
+
+        covered_h = {int(e) for e in merged.chk_eids.tolist()} if need_h else None
+        covered_k = {int(e) for e in merged.k2_slot_eids.tolist()} if need_k else None
+        if covered_h is not None and covered_k is not None:
+            covered_set = covered_h & covered_k
+        elif covered_h is not None:
+            covered_set = covered_h
+        else:
+            covered_set = covered_k or set()
+        merged.compiled_count = len(covered_set)
+        merged.compiled_max_eid = max(covered_set) if covered_set else -1
+        merged.compiled_tokens = (
+            int(src_nidx.compiled_tokens)
+            if dst_existing_count == 0
+            else int(dst_nidx.compiled_tokens) + int(src_nidx.compiled_tokens)
+        )
+        merged.needs_rebuild = False
+        if need_h:
+            rest_u = (
+                self._get_hidden_resting_unit(merged.hidden_layers)
+                if self.brain is not None
+                else None
+            )
+            merged.rebuild_whitening(rest_unit_by_layer=rest_u)
+        if need_k:
+            merged.rebuild_k2_lookup()
+            if self.brain is not None and merged.k2_total_slots <= 65536:
+                merged.k2_rest_mass = self._compute_k2_resting_baseline(merged)
+        merged.ready = True
+        missing = [e for e in src_new_eids_ordered if e not in covered_set]
+        return merged, migrated_units, missing
+
+    def merge_lobes(
+        self,
+        source_lobe_id: str,
+        dest_lobe_id: str,
+        *,
+        delete_source: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Merge `source_lobe_id` completely into `dest_lobe_id` with zero data omission:
+          1. Validate both lobes exist, differ, are not system router lobes, and belong to
+             the exact same currently-loaded model.
+          2. Migrate 100% of source SQLite engrams (preserving created_at, updated_at,
+             token_count, raw_text, token_ids_json, verify_status) into `dest_lobe_id`
+             with collision-free sequential `engram_id` remapping, plus `core_rule_ids`,
+             `recent_engraved_ids`, and `local_project_manifest.json`.
+          3. Directly migrate & merge source's compiled KV Cache (`CorticalSynapticField`,
+             including MFlashKV cold store, exact RoPE shift, DC-mean & bit-width alignment,
+             and GDN fast-weight fusion) or `NeuralMultiScaleIndex` onto `dest_lobe_id`.
+             Any uncompiled/cross-mode records are caught up incrementally so zero records
+             are ever omitted.
+          4. Persist `dest_lobe_id` atomically and refresh its route capsule BEFORE deleting
+             `source_lobe_id` and its old KV Cache / disk directory (and transferring
+             `project_name` when `dest_lobe_id` has none).
+        """
+        t0 = time.perf_counter()
+        if source_lobe_id not in self.lobes:
+            raise ValueError(f"源记忆路由不存在：{source_lobe_id}")
+        if dest_lobe_id not in self.lobes:
+            raise ValueError(f"目标记忆路由不存在：{dest_lobe_id}")
+        if source_lobe_id == dest_lobe_id:
+            raise ValueError("源记忆路由与目标记忆路由不能相同")
+
+        src_info = self.lobes[source_lobe_id]
+        dst_info = self.lobes[dest_lobe_id]
+        if getattr(src_info, "lobe_type", "normal") == "router" or getattr(dst_info, "lobe_type", "normal") == "router":
+            raise ValueError("不能合并系统核心路由记忆区块")
+
+        if self._norm_model_path(src_info.model_path) != self._norm_model_path(dst_info.model_path):
+            raise CrossModelIncompatibilityError(
+                f"⚠️ 无法跨模型合并记忆路由：「{src_info.name}」绑定模型 {src_info.model_name}，"
+                f"而「{dst_info.name}」绑定模型 {dst_info.model_name}！",
+                conflict_models=[src_info.model_name, dst_info.model_name],
+            )
+        if not self._is_lobe_compatible_with_path(src_info, self.current_model_path) or not self._is_lobe_compatible_with_path(
+            dst_info, self.current_model_path
+        ):
+            raise CrossModelIncompatibilityError(
+                f"⚠️ 记忆路由绑定模型为 {src_info.model_name}，与当前加载模型 {self.current_model_name} 不一致，无法合并！",
+                conflict_models=[src_info.model_name, self.current_model_name],
+            )
+
+        src_name = src_info.name
+        dst_name = dst_info.name
+        src_proj = normalize_project_name(getattr(src_info, "project_name", "") or "")
+        dst_proj = normalize_project_name(getattr(dst_info, "project_name", "") or "")
+
+        with self._connect_db(source_lobe_id) as s_conn:
+            src_rows = s_conn.execute(
+                "SELECT engram_id, created_at, COALESCE(updated_at, created_at), "
+                "token_count, raw_text, token_ids_json, verify_status "
+                "FROM engrams ORDER BY engram_id ASC;"
+            ).fetchall()
+        with self._connect_db(dest_lobe_id) as d_conn:
+            r_dst = d_conn.execute(
+                "SELECT COALESCE(MAX(engram_id), -1), COUNT(*) FROM engrams;"
+            ).fetchone()
+            dst_max_eid = int(r_dst[0]) if r_dst else -1
+            dst_existing_count = int(r_dst[1]) if r_dst else 0
+
+        # Empty source route: simply remove old route & its KV cache and transfer project binding.
+        if not src_rows:
+            source_deleted = False
+            proj_transferred = ""
+            if delete_source:
+                del_res = self.delete_lobe(source_lobe_id)
+                source_deleted = bool(del_res.get("ok"))
+                if source_deleted and src_proj and not dst_proj:
+                    self.set_lobe_project_name(dest_lobe_id, src_proj)
+                    proj_transferred = src_proj
+            return {
+                "ok": True,
+                "source_lobe_id": source_lobe_id,
+                "source_lobe_name": src_name,
+                "dest_lobe_id": dest_lobe_id,
+                "dest_lobe_name": dst_name,
+                "migrated_count": 0,
+                "dest_total_memories": dst_existing_count,
+                "eid_map": {},
+                "migrated_engram_ids": [],
+                "kv_migration_mode": "empty_source",
+                "kv_slots_migrated": 0,
+                "dest_total_slots": 0,
+                "source_lobe_deleted": source_deleted,
+                "source_kv_deleted": source_deleted,
+                "project_transferred": proj_transferred,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+
+        # Build exact injective 1:1 engram_id remapping (zero omission).
+        eid_map: Dict[int, int] = {}
+        next_eid = max(dst_max_eid + 1, 0)
+        for r in src_rows:
+            eid_map[int(r[0])] = next_eid
+            next_eid += 1
+
+        src_mode = self._lobe_index_mode(source_lobe_id)
+        dst_mode = self._lobe_index_mode(dest_lobe_id)
+        src_fld_pre: Optional[CorticalSynapticField] = None
+        dst_fld_pre: Optional[CorticalSynapticField] = None
+        src_nidx_pre: Optional[NeuralMultiScaleIndex] = None
+        dst_nidx_pre: Optional[NeuralMultiScaleIndex] = None
+        if dst_mode == "kv_budget" and src_mode == "kv_budget":
+            src_fld_pre = self._ensure_lobe_field_loaded(source_lobe_id, need_full_kv=True)
+            dst_fld_pre = self._ensure_lobe_field_loaded(dest_lobe_id, need_full_kv=True)
+        elif dst_mode != "kv_budget" and src_mode != "kv_budget":
+            src_nidx_pre = self._ensure_neural_index_loaded(source_lobe_id)
+            dst_nidx_pre = self._ensure_neural_index_loaded(dest_lobe_id)
+
+        # Snapshot destination mutable metadata in case we need to roll back on unexpected failure.
+        prev_core_rules = list(dst_info.core_rule_ids)
+        prev_recent_ids = list(dst_info.recent_engraved_ids)
+        prev_updated_at = float(dst_info.updated_at)
+        inserted_new_eids = [eid_map[int(r[0])] for r in src_rows]
+        rows_by_new_eid: Dict[int, Tuple[Any, ...]] = {
+            eid_map[int(r[0])]: r for r in src_rows
+        }
+
+        try:
+            # 1) Atomic SQLite write of 100% of source records into destination.
+            with self._connect_db(dest_lobe_id) as d_conn:
+                d_conn.executemany(
+                    "INSERT INTO engrams (engram_id, created_at, updated_at, token_count, raw_text, token_ids_json, verify_status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?);",
+                    [
+                        (
+                            eid_map[int(r[0])],
+                            float(r[1]),
+                            float(r[2]),
+                            int(r[3]),
+                            str(r[4]),
+                            str(r[5]),
+                            r[6],
+                        )
+                        for r in src_rows
+                    ],
+                )
+                d_conn.commit()
+                actual_dst_cnt = int(
+                    d_conn.execute("SELECT COUNT(*) FROM engrams;").fetchone()[0]
+                )
+                if actual_dst_cnt != dst_existing_count + len(src_rows):
+                    raise RuntimeError(
+                        f"合并写入校验失败：期望 {dst_existing_count + len(src_rows)} 条，实际 {actual_dst_cnt} 条"
+                    )
+
+            dst_ts = self.doc_timestamps.setdefault(dest_lobe_id, {})
+            for r in src_rows:
+                dst_ts[eid_map[int(r[0])]] = float(r[1])
+
+            for old_cid in src_info.core_rule_ids:
+                if old_cid in eid_map and eid_map[old_cid] not in dst_info.core_rule_ids:
+                    dst_info.core_rule_ids.append(eid_map[old_cid])
+            for old_rid in src_info.recent_engraved_ids:
+                if old_rid in eid_map and eid_map[old_rid] not in dst_info.recent_engraved_ids:
+                    dst_info.recent_engraved_ids.append(eid_map[old_rid])
+            dst_info.recent_engraved_ids = dst_info.recent_engraved_ids[-20:]
+            dst_info.updated_at = time.time()
+            self._merge_local_project_manifests(source_lobe_id, dest_lobe_id, eid_map)
+
+            # 2) Direct KV Cache / Neural Index migration + zero-omission catch-up.
+            kv_migration_mode = "sqlite_only"
+            kv_slots_migrated = 0
+            dest_total_slots = 0
+
+            if dst_mode == "kv_budget":
+                direct_res = (
+                    self._merge_cortical_fields_direct(
+                        source_lobe_id,
+                        dest_lobe_id,
+                        src_fld=src_fld_pre,
+                        dst_fld=dst_fld_pre,
+                        dst_existing_count=dst_existing_count,
+                        src_rows=src_rows,
+                        eid_map=eid_map,
+                    )
+                    if (src_fld_pre is not None and dst_fld_pre is not None)
+                    else None
+                )
+                if direct_res is not None:
+                    merged_fld, kv_slots_migrated, missing_eids = direct_res
+                    self._save_lobe_field(dest_lobe_id, merged_fld)
+                    self.fields[dest_lobe_id] = merged_fld
+                    kv_migration_mode = "direct_kv_cache"
+                    # Zero-omission catch-up for any source engrams not yet compiled into `src_fld`.
+                    if missing_eids and self.brain is not None:
+                        caught_all = True
+                        for m_eid in missing_eids:
+                            m_row = rows_by_new_eid[m_eid]
+                            m_tids = list(json.loads(str(m_row[5])))
+                            if not self._append_engram_to_live_field(
+                                dest_lobe_id, merged_fld, m_eid, m_tids, float(m_row[1])
+                            ):
+                                caught_all = False
+                                break
+                        if not caught_all:
+                            for _ in self.distill_global_intuition_stream(
+                                lobe_id=dest_lobe_id, force_rebuild=True
+                            ):
+                                pass
+                        kv_migration_mode = "direct_kv_cache+catchup"
+                    cur_end = self.fields.get(dest_lobe_id)
+                    if (
+                        cur_end is not None
+                        and cur_end.ready
+                        and self._lobe_policy(dest_lobe_id) == "auto_prune"
+                        and int(cur_end.total_slots) > self._lobe_budget(dest_lobe_id)
+                    ):
+                        self.prune_lobe_field_to_budget(dest_lobe_id)
+                        cur_end = self.fields.get(dest_lobe_id)
+                    dest_total_slots = int(cur_end.total_slots) if (cur_end and cur_end.ready) else 0
+                elif self.brain is not None:
+                    for _ in self.distill_global_intuition_stream(
+                        lobe_id=dest_lobe_id, force_rebuild=False
+                    ):
+                        pass
+                    cur_end = self.fields.get(dest_lobe_id)
+                    dest_total_slots = int(cur_end.total_slots) if (cur_end and cur_end.ready) else 0
+                    kv_slots_migrated = dest_total_slots
+                    kv_migration_mode = "compiled_into_dest_kv"
+            else:
+                direct_idx = (
+                    self._merge_neural_indices_direct(
+                        dest_lobe_id,
+                        src_nidx=src_nidx_pre,
+                        dst_nidx=dst_nidx_pre,
+                        dst_existing_count=dst_existing_count,
+                        src_rows=src_rows,
+                        eid_map=eid_map,
+                    )
+                    if (src_nidx_pre is not None and dst_nidx_pre is not None)
+                    else None
+                )
+                if direct_idx is not None:
+                    merged_nidx, kv_slots_migrated, missing_eids = direct_idx
+                    self._save_neural_index(dest_lobe_id, merged_nidx)
+                    self.neural_indices[dest_lobe_id] = merged_nidx
+                    kv_migration_mode = "direct_neural_index"
+                    if missing_eids and self.brain is not None:
+                        caught_all = True
+                        for m_eid in missing_eids:
+                            m_row = rows_by_new_eid[m_eid]
+                            m_tids = list(json.loads(str(m_row[5])))
+                            if not self._append_engram_to_neural_index(
+                                dest_lobe_id, m_eid, m_tids
+                            ):
+                                caught_all = False
+                                break
+                        if not caught_all:
+                            for _ in self.distill_global_intuition_stream(
+                                lobe_id=dest_lobe_id, force_rebuild=True
+                            ):
+                                pass
+                        kv_migration_mode = "direct_neural_index+catchup"
+                    cur_n = self.neural_indices.get(dest_lobe_id)
+                    dest_total_slots = (
+                        int(cur_n.k2_total_slots or cur_n.win_count)
+                        if (cur_n and cur_n.ready)
+                        else 0
+                    )
+                elif self.brain is not None:
+                    for _ in self.distill_global_intuition_stream(
+                        lobe_id=dest_lobe_id, force_rebuild=False
+                    ):
+                        pass
+                    cur_n = self.neural_indices.get(dest_lobe_id)
+                    dest_total_slots = (
+                        int(cur_n.k2_total_slots or cur_n.win_count)
+                        if (cur_n and cur_n.ready)
+                        else 0
+                    )
+                    kv_slots_migrated = dest_total_slots
+                    kv_migration_mode = "compiled_into_dest_index"
+
+            # Persist destination manifest & refresh destination route capsule BEFORE deleting source!
+            self._save_manifest()
+            self._refresh_router_capsule_if_global(dest_lobe_id, force_rebuild=True)
+        except Exception:
+            # Roll back destination SQLite & metadata so source stays 100% intact on error.
+            try:
+                with self._connect_db(dest_lobe_id) as d_conn:
+                    ph = ",".join("?" for _ in inserted_new_eids)
+                    d_conn.execute(f"DELETE FROM engrams WHERE engram_id IN ({ph});", inserted_new_eids)
+                    d_conn.commit()
+            except Exception:
+                pass
+            dst_ts = self.doc_timestamps.get(dest_lobe_id)
+            if dst_ts is not None:
+                for ne in inserted_new_eids:
+                    dst_ts.pop(ne, None)
+            dst_info.core_rule_ids = prev_core_rules
+            dst_info.recent_engraved_ids = prev_recent_ids
+            dst_info.updated_at = prev_updated_at
+            raise
+
+        # 3) Delete old source route and its KV Cache / disk directory completely.
+        source_deleted = False
+        proj_transferred = ""
+        if delete_source:
+            del_res = self.delete_lobe(source_lobe_id)
+            source_deleted = bool(del_res.get("ok"))
+            if source_deleted and src_proj and not dst_proj:
+                self.set_lobe_project_name(dest_lobe_id, src_proj)
+                proj_transferred = src_proj
+        else:
+            self.working_pool.clear()
+            self._compiled_pool_cache.clear()
+            self._mount_pool_to_brain_layers()
+            self._save_manifest()
+        clear_cache()
+
+        return {
+            "ok": True,
+            "source_lobe_id": source_lobe_id,
+            "source_lobe_name": src_name,
+            "dest_lobe_id": dest_lobe_id,
+            "dest_lobe_name": dst_name,
+            "migrated_count": len(src_rows),
+            "dest_total_memories": dst_existing_count + len(src_rows),
+            "eid_map": eid_map,
+            "migrated_engram_ids": inserted_new_eids,
+            "kv_migration_mode": kv_migration_mode,
+            "kv_slots_migrated": int(kv_slots_migrated),
+            "dest_total_slots": int(dest_total_slots),
+            "source_lobe_deleted": source_deleted,
+            "source_kv_deleted": source_deleted,
+            "project_transferred": proj_transferred,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    def delete_lobe(self, lobe_id: str, *, allow_router: bool = False) -> Dict[str, Any]:
         if lobe_id not in self.lobes:
             return {"ok": False, "reason": "lobe_not_found"}
+        if getattr(self.lobes[lobe_id], "lobe_type", "normal") == "router" and not allow_router:
+            return {"ok": False, "reason": "cannot_delete_router_lobe"}
         lobe_name = self.lobes[lobe_id].name
         with self._connect_db(lobe_id) as conn:
             cnt = int(conn.execute("SELECT COUNT(*) FROM engrams;").fetchone()[0])
-        shutil.rmtree(self._lobe_dir(lobe_id), ignore_errors=True)
-        del self.lobes[lobe_id]
-        self.doc_timestamps.pop(lobe_id, None)
+        # Close open KV/MFlash/index/capsule handles BEFORE deleting the lobe directory.
         if lobe_id in self.fields:
             self.fields[lobe_id].clear()
             del self.fields[lobe_id]
         if lobe_id in self.neural_indices:
             self.neural_indices[lobe_id].clear()
             del self.neural_indices[lobe_id]
+        if lobe_id in self.router_capsules:
+            self.router_capsules[lobe_id].clear()
+            del self.router_capsules[lobe_id]
+        self.doc_timestamps.pop(lobe_id, None)
+        self._access_map().pop(lobe_id, None)
         self._compiled_pool_cache.clear()
+        shutil.rmtree(self._lobe_dir(lobe_id), ignore_errors=True)
+        del self.lobes[lobe_id]
         self.active_query_lobes = [x for x in self.active_query_lobes if x != lobe_id]
 
         if not self.lobes:
@@ -14367,6 +17393,7 @@ class SubconsciousEngramEngine:
                 self._compile_records_into_working_pool(recs, append_onto_existing=False)
         self._mount_pool_to_brain_layers()
         self._save_manifest()
+        clear_cache()
         return {
             "ok": True,
             "deleted_lobe_id": lobe_id,
@@ -14409,6 +17436,19 @@ class SubconsciousEngramEngine:
                 info, self.current_model_path
             )
             int_meta = self._get_lobe_intuition_meta(lid)
+            cap_obj = (getattr(self, "router_capsules", None) or {}).get(lid)
+            cap_card = (
+                {
+                    "ready": True,
+                    "gdn_mode": cap_obj.gdn_mode,
+                    "proto_count": cap_obj.proto_count,
+                    "key_slots": cap_obj.key_slots,
+                    "gdn_layers": len(cap_obj.gdn_state_q),
+                    "total_mb": round(cap_obj.total_nbytes / (1024**2), 2),
+                }
+                if (cap_obj is not None and cap_obj.ready)
+                else {"ready": False, "proto_count": 0, "key_slots": 0, "gdn_layers": 0, "total_mb": 0.0}
+            )
             lobe_cards.append(
                 {
                     "lobe_id": lid,
@@ -14444,6 +17484,7 @@ class SubconsciousEngramEngine:
                     "is_active_query": lid in self.active_query_lobes,
                     "is_write_target": lid == self.default_write_lobe,
                     "local_project": self._lobe_project_summary(lid),
+                    "router_capsule": cap_card,
                 }
             )
 

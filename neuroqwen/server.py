@@ -65,6 +65,7 @@ from .memory_hub import (
     import_memory_bundle,
 )
 from .payloads import jsonable
+from .router_capsule import ROUTER_CAPSULE_GDN_MODES
 from .model_downloader import (
     FAMILY_GROUPS,
     DownloadManager,
@@ -216,6 +217,12 @@ class LobeSettingsRequest(BaseModel):
     project_name: Optional[str] = Field(None, max_length=60)
 
 
+class MergeLobesRequest(BaseModel):
+    source_lobe_id: str = Field(..., min_length=1)
+    dest_lobe_id: str = Field(..., min_length=1)
+    delete_source: bool = True
+
+
 class UpdateSynapseRequest(BaseModel):
     content: str = Field(..., min_length=1)
 
@@ -261,6 +268,17 @@ class HubSettingsRequest(BaseModel):
     router_default_kv_bits: Optional[int] = Field(
         None, ge=min(KV_BITS_OPTIONS), le=max(KV_BITS_OPTIONS)
     )
+    router_capsule_gdn_mode: Optional[str] = Field(
+        None, pattern=f"^({'|'.join(ROUTER_CAPSULE_GDN_MODES)})$"
+    )
+    rebuild_router_capsules: Optional[bool] = None
+
+
+class RebuildRouterCapsulesRequest(BaseModel):
+    gdn_mode: Optional[str] = Field(
+        None, pattern=f"^({'|'.join(ROUTER_CAPSULE_GDN_MODES)})$"
+    )
+    force_rebuild: bool = True
 
 
 class VerifyDecisionRequest(BaseModel):
@@ -1085,6 +1103,52 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     font-size: 12.5px; color: var(--ink); white-space: pre-wrap; word-break: break-word;
     background: var(--soft); border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px;
   }
+  .tag.red { background: var(--red-soft); color: var(--red); border-color: var(--red-line); }
+  button.danger.xs { padding: 2px 7px; font-size: 11px; }
+  .mcp-monitor-split {
+    display: grid; grid-template-columns: 356px minmax(0, 1fr); height: clamp(510px, 66vh, 750px);
+    min-height: 500px; overflow: hidden; border-radius: 0 0 12px 12px; background: var(--card);
+  }
+  @media (max-width: 980px) {
+    .mcp-monitor-split { grid-template-columns: 1fr; height: auto; min-height: 0; }
+    .mcp-query-pane { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--line); }
+  }
+  .mcp-query-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--line); background: #fafbfc; }
+  .mcp-pane-head { flex-shrink: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--card); display: flex; flex-direction: column; gap: 8px; }
+  .mcp-pane-title { font-size: 12.5px; font-weight: 700; color: var(--ink); display: inline-flex; align-items: center; gap: 6px; }
+  .mcp-filter-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .mcp-filter-chip { padding: 2px 9px; font-size: 11px; font-weight: 600; border-radius: 999px; border: 1px solid var(--line-2); background: var(--card); color: var(--ink-2); cursor: pointer; }
+  .mcp-filter-chip:hover { border-color: var(--blue-line); color: var(--blue); background: #f7faff; }
+  .mcp-filter-chip.active { background: var(--blue-soft); border-color: var(--blue-line); color: var(--blue); font-weight: 700; }
+  .mcp-query-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .mcp-q-row { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; background: var(--card); cursor: pointer; display: flex; flex-direction: column; gap: 5px; transition: border-color .14s ease, background .14s ease, box-shadow .14s ease; }
+  .mcp-q-row:hover { border-color: var(--blue-line); background: #f8fbff; }
+  .mcp-q-row.selected { border-color: var(--blue); background: var(--blue-soft); box-shadow: 0 1px 5px rgba(47, 111, 235, 0.11); }
+  .mcp-q-row.is-live { border-left: 3px solid var(--blue); }
+  .mcp-q-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; }
+  .mcp-q-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+  .mcp-q-text { font-size: 12.5px; font-weight: 600; color: var(--ink); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+  .mcp-q-row.selected .mcp-q-text { color: #0b2559; }
+  .mcp-q-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--ink-3); flex-wrap: wrap; }
+  .mcp-q-del { border: 1px solid transparent; background: transparent; color: var(--ink-3); padding: 1px 5px; border-radius: 5px; font-size: 11.5px; line-height: 1.1; cursor: pointer; opacity: 0; transition: opacity .12s ease; }
+  .mcp-q-row:hover .mcp-q-del, .mcp-q-row.selected .mcp-q-del { opacity: 1; }
+  .mcp-q-del:hover { background: var(--red-soft); border-color: var(--red-line); color: var(--red); }
+  .mcp-detail-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--card); }
+  .mcp-latest-bar { flex-shrink: 0; padding: 8px 14px; border-bottom: 1px solid var(--violet-line); background: linear-gradient(90deg, var(--violet-soft), #f6f9ff); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--ink); }
+  .mcp-latest-bar.is-streaming { border-bottom-color: var(--blue-line); background: linear-gradient(90deg, var(--blue-soft), #f5f3ff); }
+  .mcp-detail-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .mcp-detail-head { flex-shrink: 0; padding: 11px 15px 10px; border-bottom: 1px solid var(--line); background: var(--card); display: flex; flex-direction: column; gap: 8px; }
+  .mcp-mem-hit-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 7px 10px; border-radius: 9px; background: var(--soft); border: 1px solid var(--line); font-size: 12px; color: var(--ink-2); }
+  .mcp-mem-hit-bar.has-lobe { background: var(--violet-soft); border-color: var(--violet-line); color: var(--violet); }
+  .mcp-detail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 13px 16px 20px; display: flex; flex-direction: column; gap: 11px; background: #fcfcfd; }
+  .mcp-section-card { border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 10px 13px; display: flex; flex-direction: column; gap: 6px; }
+  .mcp-section-title { font-size: 11.5px; font-weight: 700; color: var(--ink-2); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .mcp-req-body { font-size: 13px; line-height: 1.6; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+  .mcp-result-card { border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
+  .mcp-result-card.is-streaming { border-color: var(--blue-line); box-shadow: 0 0 0 2px rgba(47, 111, 235, 0.07); }
+  .mcp-err-box { padding: 9px 11px; border-radius: 8px; background: var(--red-soft); border: 1px solid var(--red-line); color: var(--red); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+  .mcp-think-box { margin-bottom: 0; }
+  .mcp-think-box .thought-body { max-height: 195px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -1274,7 +1338,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 
       <div class="composer">
         <div class="composer-bar" style="justify-content:space-between;">
-          <span class="hint">✨ 支持直接输入<b>事实陈述</b>（如「有人欠了我们家 9 万块钱」自动查重并存入对应全局分类）、<b>跨项目提问</b>（自动挂载多分类检索）及<b>增删改查</b>。</span>
+          <span class="hint">✨ 支持直接输入<b>事实陈述</b>（自动查重并存入对应全局分类）、<b>跨项目提问</b>（自动挂载多分类检索）及<b>增删改查</b>。</span>
           <div class="row">
             <select id="routerThinkingSelect" style="padding:4px 8px;font-size:12px;">
               <option value="off">⚡ 思考关闭</option>
@@ -1428,7 +1492,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
               <code>memory_query(request, project?)</code> · <code>memory_add(request, project?)</code> · <code>memory_update(request, project?)</code> · <code>memory_delete(request, project?)</code> · <code>memory_route(request, project?)</code>
               <br />以及 2 个记忆校验工具：<code>memory_verify_list(category_id?, page_size?, cursor?)</code> · <code>memory_verify_update(category_id, memory_id, decision, content?, evidence?)</code>
               <br />以及 1 个异步结果获取工具：<code>memory_result(task_id, wait_seconds?)</code>
-              <br />上述 5 个记忆工具为异步受理：调用后立即返回任务编号 task_id，请求在本地队列中按到达顺序串行执行；客户端随后调用 memory_result 等待结果，任务完成即刻返回，未完成可带同一编号反复调用，因此客户端工具调用超时也不会丢失结果。已完成的结果保留 60 分钟，超时未取回会自动清除，避免内存无限增长。
+              <br />已内置 <b>AI「执行任务前先查询记忆 · 执行任务后将记忆存储过去」</b> 规范描述与高质量记忆撰写指引；上述 5 个记忆工具均为异步受理：调用后立即返回任务编号 task_id，请求在本地队列中按到达顺序串行执行；客户端随后调用 memory_result 等待结果，任务完成即刻返回，未完成可带同一编号反复调用，因此客户端工具调用超时也不会丢失结果。已完成的结果保留 60 分钟，超时未取回会自动清除，避免内存无限增长。
             </div>
           </div>
         </div>
@@ -1448,11 +1512,36 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           <div class="card-head">
             <h2>📡 MCP 实时调用监控与历史记录<span class="hint" id="mcpLogCountLabel" style="font-weight:400;"></span></h2>
             <div class="row">
-              <button class="secondary sm" type="button" onclick="clearMcpLogs()">🗑️ 清空历史记录</button>
+              <label class="pill" style="padding:3px 9px;font-size:11.5px;" title="开启后有新的 AI 调用进入时自动置顶选中并实时跟随流式输出">
+                <input id="mcpAutoFollowChk" type="checkbox" checked style="width:13px;height:13px;margin:0;" onchange="toggleMcpAutoFollow(this.checked)" />
+                <span>⚡ 自动追踪最新调用</span>
+              </label>
+              <button id="deleteSelectedMcpLogBtn" class="secondary sm" type="button" onclick="deleteSelectedMcpLog()" disabled title="删除当前选中的单条调用记录">🗑️ 删除当前记录</button>
+              <button id="clearMcpLogsBtn" class="danger" type="button" onclick="clearMcpLogs()" title="删除所有已完成的历史调用记录（正在执行的调用会安全保留）">🗑️ 删除调用记录</button>
             </div>
           </div>
-          <div class="card-body">
-            <div id="mcpCallList" style="display:flex;flex-direction:column;gap:10px;"></div>
+          <div class="card-body" style="padding:0;">
+            <div id="mcpMonitorSplit" class="mcp-monitor-split">
+              <div class="mcp-query-pane">
+                <div class="mcp-pane-head">
+                  <div class="row" style="justify-content:space-between;width:100%;gap:6px;">
+                    <span class="mcp-pane-title">📥 AI 查询问题列表</span>
+                    <span class="tag blue">最新在上方</span>
+                  </div>
+                  <div class="mcp-filter-row" id="mcpCallFilterBar">
+                    <button type="button" class="mcp-filter-chip active" data-mcp-filter="all" onclick="setMcpCallFilter('all')">全部</button>
+                    <button type="button" class="mcp-filter-chip" data-mcp-filter="active" onclick="setMcpCallFilter('active')">进行中</button>
+                    <button type="button" class="mcp-filter-chip" data-mcp-filter="query" onclick="setMcpCallFilter('query')">查询记忆</button>
+                    <button type="button" class="mcp-filter-chip" data-mcp-filter="write" onclick="setMcpCallFilter('write')">写入·变更</button>
+                  </div>
+                </div>
+                <div id="mcpCallList" class="mcp-query-list"></div>
+              </div>
+              <div class="mcp-detail-pane">
+                <div id="mcpLatestMemoryBar" class="mcp-latest-bar" style="display:none;"></div>
+                <div id="mcpCallDetail" class="mcp-detail-wrap"></div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1680,6 +1769,38 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="row">
               <button class="primary sm" type="button" onclick="saveRouterStorageFormat()">💾 保存默认存储格式</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2a-2. Constant-Size Per-Route Neural Perception Capsules (A + Optional B GDN) -->
+        <div class="card">
+          <div class="card-head">
+            <h2>🧩 全局记忆路由恒定压缩感知胶囊</h2>
+            <span id="settingsRouterCapsuleBadge" class="tag blue">加载中…</span>
+          </div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px;">
+            <div class="hint">
+              每个全局记忆分类在创建与写入时自动维护一份恒定大小的神经感知胶囊，体积不随原始 KV Cache 增长：必选 A 层（全架构通用：深层隐藏态原型 + 2-bit 无位置语义 Key，约 1.2 MB/路由）+ 可选 B 层（Qwen3.5/3.8 等 GDN 架构专属 8-bit 线性快权重）。加载路由目录时全量常驻，让 AI 路由感知直接洞察分类内部内容而非仅看名称。修改下方 GDN 层数选项后，将自动对现有全局分类重新生成胶囊。
+            </div>
+            <div>
+              <div class="field-label">B 层 GDN 恒定快权重深度（仅 GDN 模型生效，纯全注意力模型自动仅用 A 层）</div>
+              <select id="settingsRouterCapsuleGdnMode" style="width:100%;">
+                <option value="top4">⚡ 顶部 4 层 8-bit GDN（约 2.2 MB/路由 · 推荐，A+B 合计约 3.4 MB/路由）</option>
+                <option value="all">🧠 全量 GDN 层 8-bit（Qwen3.5/3.8 全 24 层约 13.9 MB/路由 · A+B 合计约 15.1 MB/路由）</option>
+                <option value="off">🪶 关闭 GDN 增强（仅保留 A 层全模型通用胶囊，约 1.2 MB/路由）</option>
+              </select>
+              <div id="settingsRouterCapsuleHint" class="hint" style="margin-top:5px;"></div>
+            </div>
+            <div id="settingsRouterCapsuleProgWrap" style="display:none;">
+              <div id="settingsRouterCapsuleProgText" class="hint" style="margin-bottom:4px;"></div>
+              <div style="height:6px;background:var(--line);border-radius:99px;overflow:hidden;">
+                <div id="settingsRouterCapsuleProgBar" style="height:100%;width:0%;background:var(--accent);transition:width .18s ease;"></div>
+              </div>
+            </div>
+            <div class="row">
+              <button id="btnSaveRouterCapsule" class="primary sm" type="button" onclick="saveRouterCapsuleSettings()">💾 保存并重建现有路由胶囊</button>
+              <button id="btnRebuildRouterCapsule" class="secondary sm" type="button" onclick="rebuildRouterCapsulesNow()">🔁 手动重建全部路由胶囊</button>
             </div>
           </div>
         </div>
@@ -3202,16 +3323,11 @@ function switchView(view) {
   if (currentView === 'verify_agent') refreshVerifyAgentView();
   if (currentView === 'verify_manual') refreshVerifyManualView();
   if (mcpPollTimer) {
-    clearInterval(mcpPollTimer);
+    clearTimeout(mcpPollTimer);
     mcpPollTimer = null;
   }
   if (currentView === 'mcp') {
     refreshMcpStatus();
-    if (typeof setInterval === 'function') {
-      mcpPollTimer = setInterval(() => {
-        if (currentView === 'mcp') refreshMcpStatus();
-      }, 2200);
-    }
   }
 }
 
@@ -4180,6 +4296,26 @@ function renderLobeManagement() {
     const ramTag = lb.is_loaded_in_ram
       ? t('<span class="tag green">🔥 已载入内存</span>')
       : '';
+    const rc = lb.router_capsule || {};
+    let capTag = '';
+    if (ltype === 'global' && isCompat) {
+      if (rc.ready) {
+        const capParts = [];
+        if (rc.proto_count > 0) capParts.push('H:' + rc.proto_count);
+        if (rc.key_slots > 0) capParts.push('K2:' + rc.key_slots);
+        if (rc.gdn_layers > 0) capParts.push('GDN:' + rc.gdn_layers + t('层', 1));
+        const capSpec = capParts.join('+') || 'A';
+        capTag =
+          '<span class="tag cyan" title="' +
+          escHtml(t('该路由专属恒定压缩感知胶囊（随核心路由常驻内存，不随原始 KV 增长）')) +
+          '">🧬 ' + t('胶囊 ', 2) + (rc.total_mb || 0) + 'M (' + escHtml(capSpec) + ')</span>';
+      } else {
+        capTag =
+          '<span class="tag" title="' +
+          escHtml(t('将在下次同步路由目录、路由提问或设置重建时自动初始化该路由专属恒定胶囊')) +
+          '">🧬 ' + t('胶囊待初始化') + '</span>';
+      }
+    }
     const projTag = lb.project_name
       ? t('<span class="tag cyan" title="项目记忆：外部 Agent 通过 MCP 的 project 参数读写该项目专属分类">📌 项目：', 2) + escHtml(lb.project_name) + '</span>'
       : '';
@@ -4233,7 +4369,7 @@ function renderLobeManagement() {
     row.innerHTML =
       '<div style="min-width:0;flex:1;">' +
         '<div class="lobe-name">' +
-          '<span>' + escHtml(lb.name) + '</span>' + typeTag + projTag + mChip +
+          '<span>' + escHtml(lb.name) + '</span>' + typeTag + capTag + projTag + mChip +
           (lb.index_mode ? indexModeBadge(imode) : '') +
           ramTag +
           (isAct ? t('<span class="tag green">查询中</span>') : '') +
@@ -7131,9 +7267,36 @@ function renderRouterStatusSummary(st) {
       t(' · 切批自动卸载旧区块', 1);
   } else {
     const rl = st.router_lobe || {};
+    const caps = st.capsules || {};
+    const capTotal = caps.global_count || gList.length;
+    const capLoaded = caps.loaded_count || 0;
+    let capTxt = '';
+    if (capTotal > 0) {
+      if (capLoaded > 0) {
+        capTxt =
+          t(' · 独立胶囊 ', 3) + capLoaded + '/' + capTotal + t(' 路由 (', 3) +
+          (caps.total_mb || 0) + ' MB)';
+      } else {
+        capTxt = t(' · 独立胶囊 0/', 3) + capTotal + t('（点同步初始化）', 1);
+      }
+    }
     sum.textContent =
       t('已索引 ', 2) + gList.length + t(' 个全局记忆分类 · ', 3) +
-      (rl.kv_bits || 3) + t('-bit 全量 KV · 空闲 ', 3) + (st.idle_unload_seconds || 0) + t('s 自动卸载', 1);
+      (rl.kv_bits || 3) + t('-bit 全量 KV', 1) + capTxt +
+      t(' · 空闲 ', 3) + (st.idle_unload_seconds || 0) + t('s 自动卸载', 1);
+    if (gList.length) {
+      const tipLines = gList.map(g => {
+        if (g.capsule_ready) {
+          return '• ' + g.name + ': ' + (g.capsule_mb || 0) + ' MB (H=' +
+            (g.capsule_proto_count || 0) + ', K2=' + (g.capsule_key_slots || 0) +
+            ', GDN=' + (g.capsule_gdn_layers || 0) + ')';
+        }
+        return '• ' + g.name + ': ' + t('胶囊待初始化');
+      });
+      sum.title = tipLines.join('\n');
+    } else {
+      sum.title = '';
+    }
   }
 }
 
@@ -7578,6 +7741,9 @@ async function sendRouterChat() {
     query: t('检索查询'),
     add_memory: t('自动归档记忆'),
     create_lobe: t('新建全局分类'),
+    edit_lobe: t('编辑记忆路由'),
+    delete_lobe: t('删除记忆路由'),
+    merge_lobes: t('合并记忆路由'),
     update_memory: t('精准更新记忆'),
     delete_memory: t('精准删除记忆'),
     move_memory: t('移动/重归类记忆'),
@@ -7621,6 +7787,10 @@ async function sendRouterChat() {
         } else if (evt.router_stage === 'syncing') {
           setActiveStep(0);
           routeBadge = evt.message || t('🧭 正在挂载 3-bit KV 核心路由记忆…');
+          badgeTxtEl.textContent = routeBadge;
+        } else if (evt.router_stage === 'probing') {
+          setActiveStep(0);
+          routeBadge = evt.message || t('🧬 正在通过恒定压缩记忆胶囊感知各分类内容共振…');
           badgeTxtEl.textContent = routeBadge;
         } else if (evt.router_stage === 'scanning') {
           setActiveStep(0);
@@ -7710,6 +7880,18 @@ async function sendRouterChat() {
             }
             routeBadge = parts.join(' · ');
             badgeTxtEl.textContent = routeBadge;
+          } else if (rr.action === 'merge_lobes' && rr.ok && rr.source_lobe_name && rr.lobe_name) {
+            const srcLabel = Array.isArray(rr.source_lobe_names) && rr.source_lobe_names.length
+              ? rr.source_lobe_names.join(' + ')
+              : rr.source_lobe_name;
+            routeBadge = t('🔀 判定动作：合并记忆路由 · 【', 2) + srcLabel + ' → ' + rr.lobe_name + t('】', 1);
+            badgeTxtEl.textContent = routeBadge;
+          } else if (rr.action === 'edit_lobe' && rr.ok && rr.lobe_name) {
+            routeBadge = t('✏️ 判定动作：编辑记忆路由 · 【', 2) + rr.lobe_name + t('】', 1);
+            badgeTxtEl.textContent = routeBadge;
+          } else if (rr.action === 'delete_lobe' && rr.ok && rr.lobe_name) {
+            routeBadge = t('🗑️ 判定动作：删除记忆路由 · 【', 2) + rr.lobe_name + t('】', 1);
+            badgeTxtEl.textContent = routeBadge;
           } else if (rr.action === 'move_memory' && rr.ok && rr.source_lobe_name && rr.lobe_name) {
             routeBadge = t('📦 判定动作：移动/重归类记忆 · 【', 2) + rr.source_lobe_name + ' → ' + rr.lobe_name + t('】', 1);
             badgeTxtEl.textContent = routeBadge;
@@ -7785,6 +7967,7 @@ async function refreshSettingsView() {
     if (noteInp) noteInp.value = st.router_storage_note || '';
     renderExperimentalSettings(!!st.experimental_index_modes);
     renderRouterStorageFormat(st);
+    renderRouterCapsuleSettings(st, data.router_capsules || null);
     renderVerificationSetting(!!st.memory_verification_enabled);
     const langSel = byId('settingsUiLanguage');
     if (langSel) langSel.value = UI_LANG;
@@ -7866,6 +8049,151 @@ async function saveRouterStorageFormat() {
   } catch (err) {
     showToast(t('保存默认存储格式失败: ', 2) + err.message, true);
   }
+}
+
+function _capsuleGdnLabel(mode) {
+  if (mode === 'all') return t('全量 GDN 层');
+  if (mode === 'off') return t('仅 A 层通用');
+  return t('顶部 4 层 GDN');
+}
+
+function renderRouterCapsuleSettings(st, capStats) {
+  const cfg = st || {};
+  const mode = cfg.router_capsule_gdn_mode || 'top4';
+  const sel = byId('settingsRouterCapsuleGdnMode');
+  if (sel) sel.value = mode;
+  const badge = byId('settingsRouterCapsuleBadge');
+  const hint = byId('settingsRouterCapsuleHint');
+  const cs = capStats || {};
+  if (badge) {
+    const cnt = Number(cs.loaded_count || 0);
+    const mb = Number(cs.total_mb || 0);
+    badge.textContent = _capsuleGdnLabel(mode) + (cnt > 0 ? ' · ' + cnt + t(' 个 · ', 3) + mb + ' MB' : '');
+    badge.className = 'tag ' + (mode === 'all' ? 'amber' : (mode === 'off' ? 'gray' : 'blue'));
+  }
+  if (hint) {
+    if (cs.has_gdn_layers) {
+      hint.textContent =
+        t('当前底座模型包含 ', 2) + (cs.gdn_total_layers || 0) +
+        t(' 个 GDN 线性层；当前已生效 ', 3) + (cs.gdn_selected_layers || 0) +
+        t(' 层 · 已常驻胶囊 ', 3) + (cs.loaded_count || 0) + '/' + (cs.global_count || 0) +
+        t(' 个（合计 ', 3) + (cs.total_mb || 0) + ' MB' + t('）。', 1);
+    } else if (cs.gdn_total_layers === 0 && cs.global_count !== undefined) {
+      hint.textContent =
+        t('当前底座模型为纯全注意力架构（无 GDN 层），自动仅启用全架构通用 A 层胶囊 · 已常驻 ', 2) +
+        (cs.loaded_count || 0) + '/' + (cs.global_count || 0) +
+        t(' 个（合计 ', 3) + (cs.total_mb || 0) + ' MB' + t('）。', 1);
+    } else {
+      hint.textContent = t('加载底座模型后，切换此选项会自动对现有全局分类重新生成恒定压缩胶囊。');
+    }
+  }
+}
+
+async function _streamRebuildRouterCapsules(gdnMode, forceRebuild) {
+  const wrap = byId('settingsRouterCapsuleProgWrap');
+  const txt = byId('settingsRouterCapsuleProgText');
+  const bar = byId('settingsRouterCapsuleProgBar');
+  const b1 = byId('btnSaveRouterCapsule');
+  const b2 = byId('btnRebuildRouterCapsule');
+  if (b1) b1.disabled = true;
+  if (b2) b2.disabled = true;
+  if (wrap) wrap.style.display = 'block';
+  if (bar) bar.style.width = '4%';
+  if (txt) txt.textContent = t('⏳ 正在为现有全局分类重新生成恒定压缩路由胶囊…');
+  try {
+    const res = await fetch('/api/router/capsules/rebuild/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gdn_mode: gdnMode || null, force_rebuild: forceRebuild !== false }),
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({ detail: 'HTTP ' + res.status }));
+      throw new Error(errJson.detail || 'HTTP ' + res.status);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let lastDone = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const blocks = buf.split('\n\n');
+      buf = blocks.pop() || '';
+      for (const blk of blocks) {
+        if (!blk.startsWith('data: ')) continue;
+        const evt = JSON.parse(blk.slice(6));
+        if (evt.stage === 'start') {
+          if (txt) txt.textContent = t('🔄 开始重建 ', 2) + (evt.total || 0) + t(' 个全局分类的恒定压缩胶囊…', 1);
+        } else if (evt.stage === 'progress') {
+          if (bar) bar.style.width = Math.max(5, Math.min(100, Number(evt.pct || 0))) + '%';
+          if (txt) {
+            txt.textContent =
+              t('🧩 重建进度 ', 2) + evt.done + '/' + evt.total + ' · ' + (evt.lobe_name || '') +
+              ' (' + (evt.capsule_mb || 0) + ' MB · ' + (evt.item_ms || 0) + ' ms)';
+          }
+        } else if (evt.stage === 'done') {
+          lastDone = evt;
+          if (bar) bar.style.width = '100%';
+          if (txt) {
+            txt.textContent =
+              t('✅ 已完成 ', 2) + (evt.done || 0) + t(' 个现有分类的恒定胶囊重建 · 常驻总计 ', 3) +
+              (evt.total_mb || 0) + ' MB · ' + (evt.elapsed_ms || 0) + ' ms';
+          }
+        }
+      }
+    }
+    await refreshSettingsView();
+    await refreshRouterStatus();
+    if (lastDone) {
+      showToast(
+        t('✓ 已重新生成 ', 2) + (lastDone.done || 0) + t(' 个路由感知胶囊（合计 ', 3) +
+        (lastDone.total_mb || 0) + ' MB' + t('）', 1)
+      );
+    }
+  } catch (err) {
+    if (txt) txt.textContent = t('重建路由胶囊失败: ', 2) + err.message;
+    showToast(t('重建路由胶囊失败: ', 2) + err.message, true);
+  } finally {
+    if (b1) b1.disabled = false;
+    if (b2) b2.disabled = false;
+  }
+}
+
+async function saveRouterCapsuleSettings() {
+  const sel = byId('settingsRouterCapsuleGdnMode');
+  const nextMode = sel ? sel.value : 'top4';
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        router_capsule_gdn_mode: nextMode,
+        rebuild_router_capsules: false,
+      }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || 'HTTP ' + res.status);
+    if (out.capsule_mode_changed) {
+      if (cachedState && cachedState.needs_model) {
+        showToast(t('✓ 已保存胶囊 GDN 深度设置（加载模型后将自动按新选项生成现有路由胶囊）'));
+        await refreshSettingsView();
+      } else {
+        await _streamRebuildRouterCapsules(nextMode, true);
+      }
+    } else {
+      showToast(t('✓ 路由感知胶囊设置已保存（选项未变更）'));
+      await refreshSettingsView();
+    }
+  } catch (err) {
+    showToast(t('保存路由胶囊设置失败: ', 2) + err.message, true);
+  }
+}
+
+async function rebuildRouterCapsulesNow() {
+  const sel = byId('settingsRouterCapsuleGdnMode');
+  const mode = sel ? sel.value : 'top4';
+  await _streamRebuildRouterCapsules(mode, true);
 }
 
 async function saveExperimentalSettings() {
@@ -8310,7 +8638,479 @@ async function runImportMemoryBundle() {
   }
 }
 
+let mcpSelectedCallId = null;
+let mcpLatestSeenSeq = 0;
+let mcpAutoFollow = true;
+let mcpCallFilter = 'all';
+let mcpLastCalls = [];
+let mcpRefreshInFlight = false;
+let lastMcpClientsSig = '';
+const mcpThinkOpenMap = {};
+const MCP_ACTIVE_STATUSES = ['queued', 'waiting_lobe_lock', 'routing', 'running'];
+function isMcpCallActive(status) { return MCP_ACTIVE_STATUSES.includes(String(status || '')); }
+
+function mcpStatusMeta(status) {
+  const map = {
+    queued: [t('⏳ 排队中'), 'amber'],
+    waiting_lobe_lock: [t('🔒 同分类锁等待'), 'amber'],
+    routing: [t('🧭 路由识别中'), 'violet'],
+    running: [t('⚡ 实时生成中'), 'blue'],
+    completed: [t('✅ 已完成'), 'green'],
+    failed: [t('❌ 执行失败'), 'red'],
+  };
+  return map[status] || [String(status || ''), ''];
+}
+
+function mcpToolShortBadge(call) {
+  const tool = String((call && call.tool_name) || '');
+  const act = String((call && call.action) || '');
+  if (tool === 'memory_query' || act === 'query') return [t('🔍 查询记忆'), 'blue', 'query'];
+  if (tool === 'memory_add' || act === 'add_memory' || act === 'create_lobe') return [t('💾 写入记忆'), 'green', 'write'];
+  if (act === 'merge_lobes') return [t('🔀 合并路由'), 'amber', 'write'];
+  if (act === 'edit_lobe') return [t('✏️ 编辑路由'), 'amber', 'write'];
+  if (act === 'delete_lobe') return [t('🗑️ 删除路由'), 'red', 'write'];
+  if (tool === 'memory_update' || act === 'update_memory' || act === 'move_memory') return [t('✏️ 更新记忆'), 'amber', 'write'];
+  if (tool === 'memory_delete' || act === 'delete_memory') return [t('🗑️ 删除记忆'), 'red', 'write'];
+  if (tool === 'memory_verify_list' || tool === 'memory_verify_update') return [t('🛡️ 记忆校验'), 'cyan', 'write'];
+  if (act === 'chat') return [t('💬 记忆问答'), 'violet', 'query'];
+  return [t('🧭 智能路由'), 'violet', 'query'];
+}
+
+function parseMcpCallRequest(call) {
+  let raw = String((call && call.request_text) || '').trim();
+  let proj = String((call && call.project) || '').trim();
+  const m = raw.match(/^\[[\u9879][\u76ee]:\s*([^\]]+)\]\s*/);
+  if (m) {
+    if (!proj) proj = m[1].trim();
+    raw = raw.slice(m[0].length).trim() || raw;
+  }
+  return { project: proj, cleanText: raw };
+}
+
+function formatMcpShortTime(timeStr) {
+  const s = String(timeStr || '').trim();
+  if (!s) return '';
+  const idx = s.indexOf(' ');
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+function formatMcpDurationMs(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0ms';
+  return n >= 1000 ? (n / 1000).toFixed(1) + 's' : Math.round(n) + 'ms';
+}
+
+function filterMcpCalls(calls) {
+  if (mcpCallFilter === 'active') return calls.filter(c => isMcpCallActive(c.status));
+  if (mcpCallFilter === 'query') return calls.filter(c => mcpToolShortBadge(c)[2] === 'query');
+  if (mcpCallFilter === 'write') return calls.filter(c => mcpToolShortBadge(c)[2] === 'write');
+  return calls;
+}
+
+function toggleMcpAutoFollow(checked) {
+  mcpAutoFollow = !!checked;
+  if (mcpAutoFollow && mcpLastCalls.length) {
+    mcpSelectedCallId = mcpLastCalls[0].call_id;
+    const listEl = byId('mcpCallList');
+    if (listEl) listEl.scrollTop = 0;
+    renderMcpCallMonitor(mcpLastCalls);
+  }
+}
+
+function setMcpCallFilter(filterKey) {
+  mcpCallFilter = filterKey || 'all';
+  const bar = byId('mcpCallFilterBar');
+  if (bar && typeof bar.querySelectorAll === 'function') {
+    bar.querySelectorAll('.mcp-filter-chip').forEach(btn => {
+      const on = btn.getAttribute('data-mcp-filter') === mcpCallFilter;
+      btn.className = 'mcp-filter-chip' + (on ? ' active' : '');
+    });
+  }
+  renderMcpCallMonitor(mcpLastCalls);
+}
+
+function selectMcpCall(callId) {
+  if (!callId) return;
+  mcpSelectedCallId = callId;
+  renderMcpCallMonitor(mcpLastCalls);
+}
+
+function copySelectedMcpResult() {
+  const cur = mcpLastCalls.find(c => c.call_id === mcpSelectedCallId);
+  if (!cur) return;
+  const txt = String(cur.result || cur.error || '').trim();
+  if (!txt) { showToast(t('当前记录暂无可复制的结果内容'), true); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(
+      () => showToast(t('✓ 已复制返回结果到剪贴板')),
+      () => showToast(t('复制失败'), true)
+    );
+  }
+}
+
+function renderMcpLatestMemoryBar(calls, selectedCall) {
+  const bar = byId('mcpLatestMemoryBar');
+  if (!bar) return;
+  if (!calls.length) { bar.style.display = 'none'; bar._sig = ''; return; }
+  const latest = calls[0];
+  const latestActive = isMcpCallActive(latest.status);
+  const isViewingLatest = selectedCall && selectedCall.call_id === latest.call_id;
+  const parsed = parseMcpCallRequest(latest);
+  const lobes = latest.target_lobe_names || [];
+  const sm = mcpStatusMeta(latest.status);
+  const tb = mcpToolShortBadge(latest);
+  const memSummary = lobes.length
+    ? t('调用记忆分类：', 2) + lobes.join(' + ')
+    : (parsed.project ? t('项目记忆：', 2) + parsed.project : t('等待核心路由匹配记忆分类'));
+  const sig = [latest.call_id, latest.seq, latest.status, isViewingLatest ? '1' : '0', lobes.join(','), parsed.project, tb[0]].join('|');
+  if (bar._sig === sig) return;
+  bar._sig = sig;
+  bar.style.display = 'flex';
+  bar.className = 'mcp-latest-bar' + (latestActive ? ' is-streaming' : '');
+  const jumpBtn = !isViewingLatest
+    ? '<button class="primary xs" type="button" onclick="selectMcpCall(\'' + attrStr(latest.call_id) + '\')">' +
+        (latestActive ? t('⚡ 查看实时流式输出') : t('⬆️ 回到最新调用')) +
+      '</button>'
+    : '<span class="tag ' + (latestActive ? 'blue' : 'violet') + '">' +
+        (latestActive ? t('● 正在实时流式输出') : t('📌 当前已置顶显示最新调用记忆')) +
+      '</span>';
+  bar.innerHTML =
+    '<div class="row" style="gap:6px;min-width:0;flex:1;">' +
+      (latestActive ? '<span class="pulse-dot"></span>' : '') +
+      '<strong style="font-size:12px;color:var(--ink);">' + t('🔝 最新调用记忆') + ' #' + latest.seq + '</strong>' +
+      '<span class="tag ' + sm[1] + '">' + sm[0] + '</span>' +
+      '<span class="tag ' + tb[1] + '">' + tb[0] + '</span>' +
+      '<span style="font-size:12px;color:var(--ink-2);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escHtml(memSummary) + '</span>' +
+    '</div>' +
+    '<div class="row" style="gap:6px;">' + jumpBtn + '</div>';
+}
+
+function buildMcpStepStripHtml(status) {
+  const st = String(status || 'queued');
+  let s1 = 'done', s2 = '', s3 = '', s4 = '';
+  if (st === 'queued' || st === 'waiting_lobe_lock') s1 = 'active';
+  else if (st === 'routing') { s1 = 'done'; s2 = 'active'; }
+  else if (st === 'running') { s1 = 'done'; s2 = 'done'; s3 = 'active'; }
+  else if (st === 'completed') { s1 = 'done'; s2 = 'done'; s3 = 'done'; s4 = 'done'; }
+  else if (st === 'failed') { s1 = 'done'; s2 = 'done'; s3 = 'done'; s4 = 'active'; }
+  return (
+    '<span class="router-step-chip ' + s1 + '">' + t('① 队列受理') + '</span>' +
+    '<span style="color:var(--ink-3);">→</span>' +
+    '<span class="router-step-chip ' + s2 + '">' + t('② 核心路由匹配') + '</span>' +
+    '<span style="color:var(--ink-3);">→</span>' +
+    '<span class="router-step-chip ' + s3 + '">' + t('③ 记忆召回/写入流式生成') + '</span>' +
+    '<span style="color:var(--ink-3);">→</span>' +
+    '<span class="router-step-chip ' + s4 + '">' + (st === 'failed' ? t('④ 执行异常') : t('④ 返回结果')) + '</span>'
+  );
+}
+
+function renderMcpDetailPane(selected, isLatest) {
+  const wrap = byId('mcpCallDetail');
+  const topDelBtn = byId('deleteSelectedMcpLogBtn');
+  if (!wrap) return;
+  if (!selected) {
+    if (topDelBtn) topDelBtn.disabled = true;
+    if (wrap._renderedCallId !== '__empty__') {
+      wrap._renderedCallId = '__empty__';
+      wrap.innerHTML =
+        '<div class="empty-note" style="margin:auto;max-width:460px;line-height:1.7;">' +
+          t('右侧面板将实时流式展示 AI 调用的路由推理过程、命中或写入的记忆分类，以及最终返回的完整结果。') +
+        '</div>';
+    }
+    return;
+  }
+
+  const active = isMcpCallActive(selected.status);
+  if (topDelBtn) topDelBtn.disabled = active;
+
+  if (wrap._renderedCallId !== selected.call_id) {
+    wrap._renderedCallId = selected.call_id;
+    wrap.innerHTML =
+      '<div class="mcp-detail-head">' +
+        '<div class="row" style="justify-content:space-between;align-items:center;gap:8px;">' +
+          '<div id="mcpDetBadges" class="row" style="gap:6px;"></div>' +
+          '<div class="row" style="gap:6px;">' +
+            '<span id="mcpDetTiming" class="hint"></span>' +
+            '<button class="secondary xs" type="button" onclick="copySelectedMcpResult()">' + t('📋 复制结果') + '</button>' +
+            '<button id="mcpDetDeleteBtn" class="danger xs" type="button" onclick="deleteSelectedMcpLog()">' + t('🗑️ 删除此条') + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div id="mcpDetSteps" class="router-step-strip" style="margin-bottom:0;"></div>' +
+        '<div id="mcpDetMemBar" class="mcp-mem-hit-bar"></div>' +
+      '</div>' +
+      '<div id="mcpDetScroll" class="mcp-detail-scroll">' +
+        '<div class="mcp-section-card">' +
+          '<div class="mcp-section-title"><span>' + t('📥 AI 查询问题 / 记忆指令') + '</span><span id="mcpDetTimeStr" class="hint"></span></div>' +
+          '<div id="mcpDetReqText" class="mcp-req-body"></div>' +
+        '</div>' +
+        '<details id="mcpDetThinkBox" class="thought-box mcp-think-box" style="display:none;">' +
+          '<summary id="mcpDetThinkSum"></summary>' +
+          '<div id="mcpDetThinkBody" class="thought-body"></div>' +
+        '</details>' +
+        '<div id="mcpDetResCard" class="mcp-result-card">' +
+          '<div class="mcp-section-title"><span>' + t('📤 实时流式输出与返回结果') + '</span><span id="mcpDetResState"></span></div>' +
+          '<div id="mcpDetErrBox" class="mcp-err-box" style="display:none;"></div>' +
+          '<div id="mcpDetResPlaceholder" class="hint" style="display:none;"></div>' +
+          '<div id="mcpDetResMd" class="md-body"></div>' +
+        '</div>' +
+      '</div>';
+
+    const thinkBox = byId('mcpDetThinkBox');
+    if (thinkBox && typeof thinkBox.addEventListener === 'function') {
+      const boundId = selected.call_id;
+      thinkBox.addEventListener('toggle', () => {
+        if (!thinkBox._syncingOpen) mcpThinkOpenMap[boundId] = !!thinkBox.open;
+      });
+    }
+  }
+
+  const sm = mcpStatusMeta(selected.status);
+  const tb = mcpToolShortBadge(selected);
+  const parsed = parseMcpCallRequest(selected);
+  const execMs = active ? (selected.live_exec_ms || selected.exec_ms || 0) : (selected.exec_ms || 0);
+
+  const badgesEl = byId('mcpDetBadges');
+  if (badgesEl) {
+    const bHtml =
+      (active ? '<span class="pulse-dot"></span>' : '') +
+      '<span class="tag ' + sm[1] + '">' + sm[0] + '</span>' +
+      (isLatest ? '<span class="tag blue">' + t('🔝 最新') + '</span>' : '') +
+      '<span class="tag violet">#' + selected.seq + ' · ' + escHtml(selected.client_name || 'mcp') + '</span>' +
+      '<span class="tag ' + tb[1] + '">' + tb[0] + '</span>' +
+      '<code>' + escHtml(selected.tool_name || '') + '</code>';
+    if (badgesEl._sig !== bHtml) { badgesEl._sig = bHtml; badgesEl.innerHTML = bHtml; }
+  }
+
+  const timingEl = byId('mcpDetTiming');
+  if (timingEl) {
+    timingEl.textContent = t('排队 ', 2) + formatMcpDurationMs(selected.queue_wait_ms) + t(' · 执行 ', 3) + formatMcpDurationMs(execMs);
+  }
+  const detDelBtn = byId('mcpDetDeleteBtn');
+  if (detDelBtn) detDelBtn.disabled = active;
+
+  const stepsEl = byId('mcpDetSteps');
+  if (stepsEl && stepsEl._st !== selected.status) {
+    stepsEl._st = selected.status;
+    stepsEl.innerHTML = buildMcpStepStripHtml(selected.status);
+  }
+
+  const memBar = byId('mcpDetMemBar');
+  if (memBar) {
+    const lobeNames = selected.target_lobe_names || [];
+    const lobeIds = selected.target_lobe_ids || [];
+    const hasLobe = lobeNames.length > 0;
+    memBar.className = 'mcp-mem-hit-bar' + (hasLobe ? ' has-lobe' : '');
+    let memHtml = '';
+    if (parsed.project) memHtml += '<span class="tag blue">' + t('📌 项目：', 2) + escHtml(parsed.project) + '</span>';
+    if (hasLobe) {
+      memHtml += '<strong style="font-size:12px;">' + t('🗂️ 调用记忆分类：') + '</strong>';
+      lobeNames.forEach((nm, idx) => {
+        const lid = lobeIds[idx] ? ' (' + lobeIds[idx] + ')' : '';
+        memHtml += '<span class="tag violet">' + escHtml(nm + lid) + '</span>';
+      });
+    } else if (active) {
+      memHtml += '<span>' + t('🧭 正在通过全局核心路由识别并匹配目标记忆分类…') + '</span>';
+    } else {
+      memHtml += '<span>' + (selected.action ? t('执行动作：', 2) + escHtml(selected.action) : t('未绑定特定记忆分类')) + '</span>';
+    }
+    if (memBar._sig !== memHtml) { memBar._sig = memHtml; memBar.innerHTML = memHtml; }
+  }
+
+  const timeEl = byId('mcpDetTimeStr');
+  if (timeEl) timeEl.textContent = selected.created_time_str || '';
+  const reqEl = byId('mcpDetReqText');
+  const fullReq = parsed.cleanText || selected.request_text || '';
+  if (reqEl && reqEl.textContent !== fullReq) reqEl.textContent = fullReq;
+
+  const thinkText = String(selected.thinking || '');
+  const thinkBox = byId('mcpDetThinkBox');
+  const thinkSum = byId('mcpDetThinkSum');
+  const thinkBody = byId('mcpDetThinkBody');
+  if (thinkBox && thinkSum && thinkBody) {
+    if (!thinkText && !active) {
+      thinkBox.style.display = 'none';
+    } else if (thinkText || selected.status === 'routing' || selected.status === 'running') {
+      thinkBox.style.display = 'block';
+      const sumTxt =
+        (active && !selected.result ? t('💭 正在实时流式思考与路由推理… (', 2) : t('💭 思考与路由推理过程 (', 2)) +
+        thinkText.length + t(' 字)', 1);
+      if (thinkSum.textContent !== sumTxt) thinkSum.textContent = sumTxt;
+      const userPref = mcpThinkOpenMap[selected.call_id];
+      const wantOpen = userPref !== undefined ? userPref : active;
+      if (thinkBox.open !== wantOpen) {
+        thinkBox._syncingOpen = true;
+        thinkBox.open = wantOpen;
+        thinkBox._syncingOpen = false;
+      }
+      const displayThink = thinkText || t('等待模型输出思考流…');
+      if (thinkBody.textContent !== displayThink) {
+        const nearBottom = (thinkBody.scrollHeight - thinkBody.scrollTop - thinkBody.clientHeight) < 48;
+        thinkBody.textContent = displayThink;
+        if (active && nearBottom) thinkBody.scrollTop = thinkBody.scrollHeight;
+      }
+    } else {
+      thinkBox.style.display = 'none';
+    }
+  }
+
+  const resCard = byId('mcpDetResCard');
+  const resState = byId('mcpDetResState');
+  const errBox = byId('mcpDetErrBox');
+  const resPh = byId('mcpDetResPlaceholder');
+  const resMd = byId('mcpDetResMd');
+  if (resCard) resCard.className = 'mcp-result-card' + (active ? ' is-streaming' : '');
+
+  const resText = String(selected.result || '');
+  const errText = String(selected.error || '');
+  if (resState) {
+    let stHtml = '';
+    if (active) {
+      stHtml = '<span class="row" style="gap:5px;color:var(--blue);font-size:11.5px;font-weight:700;"><span class="pulse-dot"></span>' +
+        (resText ? t('正在实时流式输出 (', 2) + resText.length + t(' 字)', 1) : t('正在准备生成结果…')) + '</span>';
+    } else if (selected.status === 'failed' || errText) {
+      stHtml = '<span class="tag red">' + t('❌ 执行异常') + '</span>';
+    } else {
+      stHtml = '<span class="tag green">' + t('✅ 已返回结果 · ', 2) + resText.length + t(' 字', 1) + '</span>';
+    }
+    if (resState._sig !== stHtml) { resState._sig = stHtml; resState.innerHTML = stHtml; }
+  }
+
+  if (errBox) {
+    if (errText) {
+      errBox.style.display = 'block';
+      const fullErr = '❌ ' + errText;
+      if (errBox.textContent !== fullErr) errBox.textContent = fullErr;
+    } else {
+      errBox.style.display = 'none';
+    }
+  }
+
+  if (resMd && resPh) {
+    if (resText) {
+      resPh.style.display = 'none';
+      resMd.style.display = 'block';
+      if (resMd._lastText !== resText || resMd._lastActive !== active) {
+        resMd._lastText = resText;
+        resMd._lastActive = active;
+        paintMarkdown(resMd, resText, active);
+      }
+    } else {
+      resMd.style.display = 'none';
+      resMd._lastText = '';
+      resMd.innerHTML = '';
+      resMd._mdBlocks = null;
+      if (errText) {
+        resPh.style.display = 'none';
+      } else {
+        resPh.style.display = 'block';
+        let waitMsg = t('等待返回结果…');
+        if (selected.status === 'queued') waitMsg = t('⏳ 请求已在 FIFO 队列中受理，正在等待前方任务完成…');
+        else if (selected.status === 'waiting_lobe_lock') waitMsg = t('🔒 正在等待同一记忆分类的串行写入保护锁…');
+        else if (selected.status === 'routing') waitMsg = t('🧭 正在通过全局核心路由匹配目标记忆分类…');
+        else if (selected.status === 'running') waitMsg = t('⚡ 已加载目标记忆分类，本地模型正在实时推理并准备流式输出…');
+        else if (selected.status === 'completed') waitMsg = t('（本次调用已完成，未返回文本内容）');
+        if (resPh.textContent !== waitMsg) resPh.textContent = waitMsg;
+      }
+    }
+  }
+}
+
+function renderMcpCallMonitor(rawCalls) {
+  const calls = (rawCalls || []).slice().sort((a, b) => (b.seq || 0) - (a.seq || 0));
+  mcpLastCalls = calls;
+  const list = byId('mcpCallList');
+  const cntEl = byId('mcpLogCountLabel');
+  const activeCount = calls.filter(c => isMcpCallActive(c.status)).length;
+  if (cntEl) {
+    cntEl.textContent =
+      t('共 ', 2) + calls.length + t(' 条记录', 3) +
+      (activeCount > 0 ? t(' · 实时流式执行中 ', 3) + activeCount : t(' · 最新置顶'));
+  }
+  const newest = calls[0] || null;
+  if (newest && (newest.seq || 0) > mcpLatestSeenSeq) {
+    const hadPrev = mcpLatestSeenSeq > 0;
+    mcpLatestSeenSeq = newest.seq || 0;
+    if (mcpAutoFollow || !mcpSelectedCallId || !calls.some(c => c.call_id === mcpSelectedCallId)) {
+      mcpSelectedCallId = newest.call_id;
+      if (hadPrev && list) list.scrollTop = 0;
+    }
+  }
+  const filtered = filterMcpCalls(calls);
+  if (!calls.length) mcpSelectedCallId = null;
+  else if (!mcpSelectedCallId || !calls.some(c => c.call_id === mcpSelectedCallId)) {
+    mcpSelectedCallId = (filtered[0] || calls[0]).call_id;
+  }
+  const selected = calls.find(c => c.call_id === mcpSelectedCallId) || null;
+  renderMcpLatestMemoryBar(calls, selected);
+
+  if (list) {
+    if (!calls.length) {
+      if (list._mode !== 'empty_all') {
+        list._mode = 'empty_all'; list._idsSig = '';
+        list.innerHTML = '<div class="empty-note" style="line-height:1.65;">' + t('暂无 MCP 调用记录。将上方配置一键注入到 Codex / Claude Code / 反重力后，AI 执行任务前的查询问题与执行后的记忆存储都会按最新在最上方实时列出。') + '</div>';
+      }
+    } else if (!filtered.length) {
+      if (list._mode !== 'empty_filter') {
+        list._mode = 'empty_filter'; list._idsSig = '';
+        list.innerHTML = '<div class="empty-note">' + t('当前筛选条件下暂无匹配的调用记录。') + '</div>';
+      }
+    } else {
+      list._mode = 'rows';
+      const idsSig = filtered.map(c => c.call_id).join(',');
+      if (list._idsSig !== idsSig || list.children.length !== filtered.length) {
+        list._idsSig = idsSig; list.innerHTML = '';
+        filtered.forEach(c => {
+          const row = document.createElement('div');
+          row.setAttribute('data-call-id', c.call_id);
+          row.onclick = () => selectMcpCall(c.call_id);
+          list.appendChild(row);
+        });
+      }
+      filtered.forEach((c, idx) => {
+        const row = list.children[idx];
+        if (!row) return;
+        const active = isMcpCallActive(c.status);
+        const isSel = selected && selected.call_id === c.call_id;
+        const sm = mcpStatusMeta(c.status);
+        const tb = mcpToolShortBadge(c);
+        const parsed = parseMcpCallRequest(c);
+        const lobes = c.target_lobe_names || [];
+        const durMs = active ? (c.live_exec_ms || c.exec_ms || 0) : (c.exec_ms || 0);
+        const cls = 'mcp-q-row' + (isSel ? ' selected' : '') + (active ? ' is-live' : '');
+        if (row.className !== cls) row.className = cls;
+        const rowSig = [c.call_id, c.status, tb[0], parsed.project, lobes.join(','), parsed.cleanText, formatMcpDurationMs(durMs), c.created_time_str].join('|');
+        if (row._rowSig === rowSig) return;
+        row._rowSig = rowSig;
+        const catTxt = lobes.length ? '🗂️ ' + lobes.join(' + ') : (parsed.project ? '📌 ' + parsed.project : c.tool_name);
+        const delHtml = !active ? '<button type="button" class="mcp-q-del" title="' + t('删除此条调用记录') + '" onclick="deleteMcpLog(\'' + attrStr(c.call_id) + '\', event)">✕</button>' : '';
+        row.innerHTML =
+          '<div class="mcp-q-top"><div class="mcp-q-badges">' +
+            (active ? '<span class="pulse-dot"></span>' : '') +
+            '<strong style="color:var(--violet);">#' + c.seq + '</strong>' +
+            '<span class="tag ' + tb[1] + '">' + tb[0] + '</span>' +
+            '<span class="tag ' + sm[1] + '">' + sm[0] + '</span>' +
+          '</div><div class="row" style="gap:4px;flex-shrink:0;"><span class="hint" style="font-size:10.5px;">' + escHtml(c.client_name || 'mcp') + '</span>' + delHtml + '</div></div>' +
+          '<div class="mcp-q-text">' + escHtml(parsed.cleanText || c.request_text || t('（空请求）')) + '</div>' +
+          '<div class="mcp-q-foot"><span style="max-width:205px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escHtml(catTxt) + '</span><span>' + escHtml(formatMcpShortTime(c.created_time_str)) + (durMs > 0 ? ' · ' + formatMcpDurationMs(durMs) : '') + '</span></div>';
+      });
+    }
+  }
+  renderMcpDetailPane(selected, !!(newest && selected && newest.call_id === selected.call_id));
+}
+
+function scheduleNextMcpPoll(fast) {
+  if (mcpPollTimer) { clearTimeout(mcpPollTimer); mcpPollTimer = null; }
+  if (currentView !== 'mcp' || typeof setTimeout !== 'function') return;
+  mcpPollTimer = setTimeout(() => {
+    mcpPollTimer = null;
+    if (currentView === 'mcp') refreshMcpStatus();
+  }, fast ? 350 : 2000);
+}
+
 async function refreshMcpStatus() {
+  if (mcpRefreshInFlight) return;
+  mcpRefreshInFlight = true;
+  let hasActive = false;
   try {
     const res = await fetch('/api/mcp/status');
     if (!res.ok) return;
@@ -8333,9 +9133,12 @@ async function refreshMcpStatus() {
     if (idInp && document.activeElement !== idInp) idInp.value = String(data.idle_unload_seconds === undefined ? 600 : data.idle_unload_seconds);
 
     const grid = byId('mcpClientGrid');
-    if (grid) {
+    const clientsList = data.clients || [];
+    const clientsSig = JSON.stringify(clientsList);
+    if (grid && clientsSig !== lastMcpClientsSig) {
+      lastMcpClientsSig = clientsSig;
       grid.innerHTML = '';
-      (data.clients || []).forEach(c => {
+      clientsList.forEach(c => {
         const card = document.createElement('div');
         card.className = 'mcp-client-card' + (c.installed ? ' installed' : '');
         const cid = attrStr(c.client_id);
@@ -8359,57 +9162,17 @@ async function refreshMcpStatus() {
       });
     }
 
-    const cntEl = byId('mcpLogCountLabel');
     const calls = data.calls || [];
-    if (cntEl) cntEl.textContent = t('共 ', 2) + calls.length + t(' 条记录（实时刷新）', 1);
-    const list = byId('mcpCallList');
-    if (list) {
-      list.innerHTML = '';
-      if (!calls.length) {
-        list.innerHTML = t('<div class="empty-note">暂无 MCP 调用记录。将上方配置一键注入到 Codex / Claude Code / 反重力后，AI 客户端的所有记忆调用、排队状态、思考过程与返回结果都会在此实时展示。</div>');
-      } else {
-        const statusMap = {
-          queued: [t('⏳ 排队中'), 'amber'],
-          waiting_lobe_lock: [t('🔒 同分类排队等待'), 'amber'],
-          routing: [t('🧭 路由识别中'), 'violet'],
-          running: [t('⚡ 执行中'), 'blue'],
-          completed: [t('✅ 完成'), 'green'],
-          failed: [t('❌ 失败'), 'red'],
-        };
-        calls.forEach(c => {
-          const item = document.createElement('div');
-          const active = ['queued', 'waiting_lobe_lock', 'routing', 'running'].includes(c.status);
-          item.className = 'mcp-call-item' + (active ? ' is-active' : '');
-          const sm = statusMap[c.status] || [c.status, ''];
-          const lobesTxt = (c.target_lobe_names || []).length
-            ? t('命中分类：【', 2) + c.target_lobe_names.join(' + ') + t('】(', 3) + (c.target_lobe_ids || []).join(', ') + ')'
-            : (c.action ? t('动作：', 2) + c.action : t('等待路由'));
-          const thinkHtml = c.thinking
-            ? '<details class="think-block"' + (active ? ' open' : '') + t('><summary>💭 思考与路由过程 (', 3) + c.thinking.length + t(' 字)</summary><pre>', 3) + escHtml(c.thinking) + '</pre></details>'
-            : '';
-          const resHtml = c.error
-            ? '<div class="mcp-call-body" style="color:var(--red);">❌ ' + escHtml(c.error) + '</div>'
-            : (c.result
-              ? '<div class="mcp-call-body">' + escHtml(c.result) + '</div>'
-              : t('<div class="hint">等待返回结果…</div>'));
-          item.innerHTML =
-            '<div class="mcp-call-head">' +
-              '<div class="row">' +
-                '<span class="tag ' + sm[1] + '">' + sm[0] + '</span>' +
-                '<span class="tag violet">#' + c.seq + ' · ' + escHtml(c.client_name) + '</span>' +
-                '<code>' + escHtml(c.tool_name) + '</code>' +
-                '<span style="color:var(--ink-2);">' + escHtml(lobesTxt) + '</span>' +
-              '</div>' +
-              '<span class="hint">' + escHtml(c.created_time_str || '') + t(' · 排队 ', 3) + (c.queue_wait_ms || 0) + t('ms · 执行 ', 3) + (c.exec_ms || 0) + 'ms</span>' +
-            '</div>' +
-            t('<div style="font-size:12.5px;font-weight:600;color:var(--ink);">📥 请求：', 3) + escHtml(c.request_text || '') + '</div>' +
-            thinkHtml +
-            resHtml;
-          list.appendChild(item);
-        });
-      }
-    }
-  } catch (e) {}
+    hasActive =
+      (data.in_flight_count || 0) > 0 ||
+      (data.queued_count || 0) > 0 ||
+      calls.some(c => isMcpCallActive(c.status));
+    renderMcpCallMonitor(calls);
+  } catch (e) {
+  } finally {
+    mcpRefreshInFlight = false;
+    scheduleNextMcpPoll(hasActive);
+  }
 }
 
 async function saveMcpSettings() {
@@ -8471,14 +9234,39 @@ async function clearMcpTasks() {
   }
 }
 
+async function deleteMcpLog(callId, evt) {
+  if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();
+  const cid = String(callId || '').trim();
+  if (!cid) return;
+  try {
+    const res = await fetch('/api/mcp/logs/' + encodeURIComponent(cid), { method: 'DELETE' });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || ('HTTP ' + res.status));
+    delete mcpThinkOpenMap[cid];
+    if (mcpSelectedCallId === cid) mcpSelectedCallId = null;
+    showToast(t('✓ 已删除该条 MCP 调用记录'));
+    await refreshMcpStatus();
+  } catch (err) {
+    showToast(t('删除记录失败: ', 2) + err.message, true);
+  }
+}
+
+async function deleteSelectedMcpLog() {
+  if (!mcpSelectedCallId) return;
+  await deleteMcpLog(mcpSelectedCallId, null);
+}
+
 async function clearMcpLogs() {
   try {
     const res = await fetch('/api/mcp/logs', { method: 'DELETE' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    showToast(t('✓ 已清空历史 MCP 调用记录'));
+    const out = await res.json().catch(() => ({}));
+    mcpSelectedCallId = null;
+    Object.keys(mcpThinkOpenMap).forEach(k => { delete mcpThinkOpenMap[k]; });
+    showToast(t('✓ 已删除历史 MCP 调用记录：', 2) + (out.removed || 0));
     await refreshMcpStatus();
   } catch (err) {
-    showToast(t('清空失败: ', 2) + err.message, true);
+    showToast(t('删除失败: ', 2) + err.message, true);
   }
 }
 
@@ -8564,7 +9352,12 @@ def create_app(
         """
         core_router.set_new_lobe_defaults(mcp_scheduler.new_lobe_defaults())
 
+    def _sync_router_capsule_settings() -> None:
+        """Mirror the Settings constant-size route capsule GDN depth onto router and engine."""
+        core_router.set_capsule_gdn_mode(mcp_scheduler.router_capsule_gdn_mode, engine=v9_engine)
+
     _sync_router_new_lobe_defaults()
+    _sync_router_capsule_settings()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -8592,6 +9385,8 @@ def create_app(
                 try:
                     async with gpu_lock:
                         if v9_engine is not None:
+                            if hasattr(v9_engine, "evict_idle_lobe_kv"):
+                                v9_engine.evict_idle_lobe_kv(max(60.0, float(idle_sec) * 0.35))
                             v9_engine.unload_idle_lobes(idle_sec)
                 except Exception:
                     pass
@@ -8657,7 +9452,11 @@ def create_app(
     @app.middleware("http")
     async def _guard_model_free(request: Request, call_next):
         path = request.url.path
-        is_free = path in MODEL_FREE_PATHS or path.startswith("/api/mcp/clients/")
+        is_free = (
+            path in MODEL_FREE_PATHS
+            or path.startswith("/api/mcp/clients/")
+            or path.startswith("/api/mcp/logs/")
+        )
         if v9_engine is None and not is_free:
             return JSONResponse(
                 status_code=503,
@@ -8686,8 +9485,11 @@ def create_app(
                 new_brain, model_id=reg.model_id, model_name=reg.name
             )
         _sync_verification_flag()
+        _sync_router_capsule_settings()
         try:
             core_router.ensure_router_lobe(v9_engine)
+            if hasattr(v9_engine, "load_existing_router_capsules_from_disk"):
+                v9_engine.load_existing_router_capsules_from_disk()
         except Exception:
             pass
         model_registry.set_active_model(reg.model_id)
@@ -8748,29 +9550,32 @@ def create_app(
             # that does not exist would turn one failure into two, so when there is
             # nothing to fall back to we stay model-less and say why — the studio
             # is still up and the user can pick a different directory.
-            can_recover = (
-                had_model
-                and os.path.isfile(os.path.join(DEFAULT_QWEN9B_PATH, "config.json"))
+            fallback_path = (
+                cur_abs
+                if (cur_abs and cur_abs != target_model.path and os.path.isfile(os.path.join(cur_abs, "config.json")))
+                else (DEFAULT_QWEN9B_PATH if os.path.isfile(os.path.join(DEFAULT_QWEN9B_PATH, "config.json")) else "")
             )
+            can_recover = had_model and bool(fallback_path)
             if not can_recover:
                 app.state.needs_model = v9_engine is None
                 app.state.model_error = f"{target_model.name}: {exc}"
                 print(f"⚠️ 加载模型失败：{exc}（当前未加载任何模型，请在界面中另选一个）", flush=True)
                 raise RuntimeError(L(f"模型加载失败：{exc}", f"Model load failed: {exc}")) from exc
+            fb = model_registry.find_by_path_or_id(fallback_path)
+            fb_name = fb.name if fb else (Path(fallback_path).name or DEFAULT_QWEN9B_ID)
             print(
-                f"⚠️ 加载新模型失败 ({exc})，正在自动回退恢复至默认模型 {DEFAULT_QWEN9B_ID}...",
+                f"⚠️ 加载新模型失败 ({exc})，正在自动回退恢复至原模型 {fb_name}...",
                 flush=True,
             )
-            fb = model_registry.find_by_path_or_id(DEFAULT_QWEN9B_PATH)
             rec_brain = BioBrainEngine(
-                model_path=DEFAULT_QWEN9B_PATH,
+                model_path=fallback_path,
                 lobe_dir=old_lobe_dir,
             )
             brain = rec_brain
             v9_engine.rebind_brain(
                 rec_brain,
-                model_id=fb.model_id if fb else DEFAULT_QWEN9B_ID,
-                model_name=fb.name if fb else DEFAULT_QWEN9B_ID,
+                model_id=fb.model_id if fb else fb_name,
+                model_name=fb_name,
             )
             raise RuntimeError(
                 L(
@@ -8893,6 +9698,36 @@ def create_app(
                 return v9_engine.duplicate_lobe(lobe_id, name=req.name)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/lobes/merge")
+    async def api_merge_lobes(req: MergeLobesRequest) -> Dict[str, Any]:
+        async with gpu_lock:
+            try:
+                src_was_global = (
+                    req.source_lobe_id in v9_engine.lobes
+                    and getattr(v9_engine.lobes[req.source_lobe_id], "lobe_type", "normal") == "global"
+                )
+                dst_is_global = (
+                    req.dest_lobe_id in v9_engine.lobes
+                    and getattr(v9_engine.lobes[req.dest_lobe_id], "lobe_type", "normal") == "global"
+                )
+                res = v9_engine.merge_lobes(
+                    req.source_lobe_id,
+                    req.dest_lobe_id,
+                    delete_source=req.delete_source,
+                )
+                if res.get("ok") and (src_was_global or dst_is_global):
+                    try:
+                        core_router.sync_router_catalog(v9_engine, force=True)
+                    except Exception:
+                        pass
+                return res
+            except CrossModelIncompatibilityError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(500, str(exc)) from exc
 
     @app.post("/api/v9/prune_field")
     async def api_prune_v9_field(req: PruneFieldRequest) -> Dict[str, Any]:
@@ -9490,6 +10325,14 @@ def create_app(
                 except Exception:
                     pass
         if not res.get("ok"):
+            if res.get("reason") == "cannot_delete_router_lobe":
+                raise HTTPException(
+                    400,
+                    L(
+                        "不能删除系统核心路由记忆区块",
+                        "Cannot delete the system core router memory lobe",
+                    ),
+                )
             raise HTTPException(404, f"Lobe '{lobe_id}' not found")
         return res
 
@@ -9732,7 +10575,10 @@ def create_app(
             out["router_scan_batch_size"] = int(mcp_scheduler.router_scan_batch_size)
             return out
         async with gpu_lock:
+            _sync_router_capsule_settings()
             core_router.ensure_router_lobe(v9_engine)
+            if hasattr(v9_engine, "load_existing_router_capsules_from_disk"):
+                v9_engine.load_existing_router_capsules_from_disk()
             out = core_router.get_router_status(v9_engine, mcp_scheduler.idle_unload_seconds)
             out["default_router_model_id"] = mcp_scheduler.default_router_model_id
             out["default_router_model_name"] = def_reg.name if def_reg else mcp_scheduler.default_router_model_id
@@ -9744,9 +10590,31 @@ def create_app(
     @app.post("/api/router/sync")
     async def api_router_sync() -> Dict[str, Any]:
         async with gpu_lock:
+            _sync_router_capsule_settings()
             res = core_router.sync_router_catalog(v9_engine, force=True)
             res["status"] = core_router.get_router_status(v9_engine, mcp_scheduler.idle_unload_seconds)
             return res
+
+    @app.post("/api/router/capsules/rebuild/stream")
+    async def api_router_capsules_rebuild_stream(
+        req: RebuildRouterCapsulesRequest,
+    ) -> StreamingResponse:
+        async def gen() -> AsyncGenerator[str, None]:
+            async with gpu_lock:
+                eff_mode = req.gdn_mode or mcp_scheduler.router_capsule_gdn_mode
+                core_router.set_capsule_gdn_mode(eff_mode, engine=v9_engine)
+                with closing(
+                    core_router.rebuild_router_capsules_stream(
+                        v9_engine,
+                        gdn_mode=eff_mode,
+                        force_rebuild=bool(req.force_rebuild),
+                    )
+                ) as stream:
+                    for evt in stream:
+                        yield f"data: {json.dumps(jsonable(evt), ensure_ascii=False)}\n\n"
+                        await asyncio.sleep(0)
+
+        return ChatStreamingResponse(gen(), media_type="text/event-stream")
 
     @app.post("/api/router/unload_idle")
     async def api_router_unload_idle(req: UnloadLobeRequest) -> Dict[str, Any]:
@@ -9807,15 +10675,32 @@ def create_app(
         def_reg = model_registry.find_by_path_or_id(def_key) if def_key else None
         if v9_engine is not None:
             async with gpu_lock:
+                _sync_router_capsule_settings()
                 storage = get_storage_stats(v9_root, engine=v9_engine)
                 active_name = v9_engine.current_model_name
+                router_capsules = (
+                    v9_engine.get_router_capsule_stats()
+                    if hasattr(v9_engine, "get_router_capsule_stats")
+                    else None
+                )
         else:
             storage = get_storage_stats(v9_root, engine=None)
             active_name = L("未加载", "Not loaded")
+            router_capsules = {
+                "gdn_mode": settings.get("router_capsule_gdn_mode", "top4"),
+                "effective_gdn_mode": settings.get("router_capsule_gdn_mode", "top4"),
+                "has_gdn_layers": False,
+                "gdn_total_layers": None,
+                "gdn_selected_layers": 0,
+                "loaded_count": 0,
+                "global_count": None,
+                "total_mb": 0.0,
+            }
         return {
             "ok": True,
             "settings": settings,
             "storage": storage,
+            "router_capsules": router_capsules,
             "active_model_name": active_name,
             "default_router_model_name": def_reg.name if def_reg else settings["default_router_model_id"],
         }
@@ -9841,6 +10726,7 @@ def create_app(
             current_mode=mcp_scheduler.router_default_index_mode,
             enabled=req.experimental_index_modes,
         )
+        prev_capsule_gdn_mode = mcp_scheduler.router_capsule_gdn_mode
         res = mcp_scheduler.update_settings(
             max_concurrency=req.max_concurrency,
             idle_unload_seconds=req.idle_unload_seconds,
@@ -9858,10 +10744,31 @@ def create_app(
             router_default_slot_budget=req.router_default_slot_budget,
             router_default_compile_policy=req.router_default_compile_policy,
             router_default_kv_bits=req.router_default_kv_bits,
+            router_capsule_gdn_mode=req.router_capsule_gdn_mode,
         )
         set_ui_language(mcp_scheduler.ui_language)
         _sync_verification_flag()
         _sync_router_new_lobe_defaults()
+        _sync_router_capsule_settings()
+        capsule_mode_changed = bool(
+            req.router_capsule_gdn_mode is not None
+            and mcp_scheduler.router_capsule_gdn_mode != prev_capsule_gdn_mode
+        )
+        should_rebuild = (
+            bool(req.rebuild_router_capsules)
+            if req.rebuild_router_capsules is not None
+            else capsule_mode_changed
+        )
+        res["capsule_mode_changed"] = capsule_mode_changed
+        if should_rebuild and v9_engine is not None:
+            async with gpu_lock:
+                if v9_engine is not None:
+                    _sync_router_capsule_settings()
+                    res["capsule_rebuild"] = core_router.rebuild_router_capsules(
+                        v9_engine,
+                        gdn_mode=mcp_scheduler.router_capsule_gdn_mode,
+                        force_rebuild=True,
+                    )
         return res
 
     @app.post("/api/settings/apply_router_model")
@@ -9923,6 +10830,7 @@ def create_app(
                 )
                 _sync_verification_flag()
                 _sync_router_new_lobe_defaults()
+                _sync_router_capsule_settings()
                 return res
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
@@ -9973,6 +10881,21 @@ def create_app(
     async def api_mcp_clear_logs() -> Dict[str, Any]:
         removed = mcp_scheduler.clear_logs()
         return {"ok": True, "removed": removed}
+
+    @app.delete("/api/mcp/logs/{call_id}")
+    async def api_mcp_delete_log(call_id: str) -> Dict[str, Any]:
+        res = mcp_scheduler.delete_log(call_id)
+        if not res.get("ok"):
+            if res.get("reason") == "active":
+                raise HTTPException(
+                    409,
+                    L("该调用正在执行中，完成后方可删除", "This call is still running and can be deleted once finished"),
+                )
+            raise HTTPException(
+                404,
+                L("未找到对应的调用记录", "Call record not found"),
+            )
+        return res
 
     @app.get("/api/mcp/tasks")
     async def api_mcp_tasks() -> Dict[str, Any]:
@@ -10246,11 +11169,12 @@ def create_app(
                     v9_engine.lobes[lid].name for lid in dec.target_lobe_ids if lid in v9_engine.lobes
                 ]
                 lock_keys = list(dec.target_lobe_ids)
-                if dec.action == "move_memory":
+                if dec.action in ("move_memory", "merge_lobes"):
                     if dec.source_lobe_id:
                         lock_keys.append(dec.source_lobe_id)
-                    if not dec.target_lobe_ids:
-                        lock_keys.append("__router_catalog__")
+                    lock_keys.append("__router_catalog__")
+                if dec.action in ("edit_lobe", "delete_lobe"):
+                    lock_keys.append("__router_catalog__")
                 if dec.action == "chat" and dec.store_memory:
                     if dec.store_lobe_id:
                         lock_keys.append(dec.store_lobe_id)
@@ -10373,10 +11297,11 @@ def resolve_boot_model(state_root: Path, explicit: Optional[str] = None) -> Opti
     reg_file = state_root / "models_registry.json"
     if reg_file.is_file():
         try:
-            saved = json.loads(reg_file.read_text(encoding="utf-8")).get("active_model_id")
-            found = registry.find_by_path_or_id(saved) if saved else None
-            if found:
-                return found.path
+            reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+            for saved_key in (reg_data.get("active_model_id"), reg_data.get("active_model_path")):
+                found = registry.find_by_path_or_id(saved_key) if saved_key else None
+                if found:
+                    return found.path
         except Exception:
             pass
     if os.path.isfile(os.path.join(DEFAULT_QWEN9B_PATH, "config.json")):

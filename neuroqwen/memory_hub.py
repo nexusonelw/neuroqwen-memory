@@ -55,6 +55,11 @@ from .engram_v9 import (
     normalize_kv_bits,
 )
 from .payloads import atomic_write_json
+from .router_capsule import (
+    ROUTER_CAPSULE_GDN_MODE_DEFAULT,
+    ROUTER_CAPSULE_GDN_MODES,
+    normalize_router_capsule_gdn_mode,
+)
 from .verification import (
     UNCONFIRMED_TAG,
     VERIFY_PENDING_STATUSES,
@@ -558,10 +563,40 @@ _CHAT_QUESTION_LEADIN_PREFIX_RE = re.compile(
 )
 
 
+_NON_STORE_MEMORY_CMD_RE = re.compile(
+    r"(?:(?:帮我|请帮我|麻烦帮我|请|请你|给我|麻烦)\s*(?:一下|下)?\s*"
+    r"(?:清理|清除|清空|删除|删掉|移除|移走|移动|合并|更新|修改|更正|替换|编辑|"
+    r"查询|查找|查看|搜索|检索|检查|核对|梳理|排查|列出|展示|看看|卸载|同步|导出|备份))"
+    r"|(?:(?:清理|清除|清空|删除|删掉|移除|忘掉|切除)(?:一下|下|掉)?\s*.{0,24}"
+    r"(?:记忆|记录|条目|内容|待办|任务|清单|历史|旧的|过期|重复|分类))"
+)
+
+
+def _is_non_store_memory_command(text: str) -> bool:
+    """
+    Detect explicit memory-management / cleanup / delete / inspect commands
+    (e.g. '帮我清理一下旧的历史任务记忆', '帮我删除过期待办', '帮我核对下历史记录').
+    Strictly a NEGATIVE guard to stop management commands from being mistaken for
+    storable declarative facts — never triggers any destructive action on its own.
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    return bool(_NON_STORE_MEMORY_CMD_RE.search(t))
+
+
+def _extract_explicit_engram_id_from_text(text: str) -> Optional[int]:
+    """Return the integer engram ID only when the user explicitly wrote `#N` or `编号 N`."""
+    m = re.search(r"#(\d+)\b|(?:id|编号|记忆)\s*[:=#]?\s*(\d+)\b", text or "", re.IGNORECASE)
+    if not m:
+        return None
+    return int(m.group(1) or m.group(2))
+
+
 def _is_clause_question_or_request(clause: str) -> bool:
     if not clause:
         return True
-    if _is_interrogative(clause) or _has_chat_request_intent(clause):
+    if _is_interrogative(clause) or _has_chat_request_intent(clause) or _is_non_store_memory_command(clause):
         return True
     if _CHAT_QUESTION_OR_FILLER_PREFIX_RE.search(clause):
         return True
@@ -659,7 +694,13 @@ def _looks_like_declarative_fact(text: str) -> bool:
     (e.g., '有人欠了我们家 9 万块钱', '订单服务今天切到了 Redis 集群').
     """
     t = (text or "").strip()
-    if len(t) < 4 or _is_interrogative(t) or _has_chat_request_intent(t):
+    if (
+        len(t) < 4
+        or _is_interrogative(t)
+        or _has_chat_request_intent(t)
+        or _is_explicit_memory_query(t)
+        or _is_non_store_memory_command(t)
+    ):
         return False
     # Ignore short greetings / acknowledgments.
     if re.fullmatch(r"(?:你好|您好|hi|hello|谢谢|感谢|好的|ok|明白|收到|嗯|哈喽|早安|晚安)[!！。.~～]*", t, re.IGNORECASE):
@@ -673,7 +714,8 @@ def _looks_like_declarative_fact(text: str) -> bool:
         t,
     ):
         return True
-    if re.search(r"(?:我|我们|我家|我们家|爸|妈|朋友|同事|客户|老板|团队|项目|系统|服务|接口|数据库|服务器)", t) and len(t) >= 8:
+    # Do not match the '我' inside request phrases like '帮我...' / '给我...' / '告诉我...'.
+    if re.search(r"(?:(?<![帮给替为让诉])我|我们|我家|我们家|爸|妈|朋友|同事|客户|老板|团队|项目|系统|服务|接口|数据库|服务器)", t) and len(t) >= 8:
         return True
     return False
 
@@ -711,8 +753,22 @@ def _infer_semantic_category_name(text: str) -> str:
     return "个人与生活综合备忘"
 
 
+ROUTER_ACTIONS: Tuple[str, ...] = (
+    "chat",
+    "query",
+    "create_lobe",
+    "edit_lobe",
+    "delete_lobe",
+    "merge_lobes",
+    "add_memory",
+    "update_memory",
+    "delete_memory",
+    "move_memory",
+)
+
+
 def _infer_action_heuristic(text: str, forced_action: Optional[str] = None) -> str:
-    if forced_action in ("chat", "query", "create_lobe", "add_memory", "update_memory", "delete_memory", "move_memory"):
+    if forced_action in ROUTER_ACTIONS:
         return forced_action
     t = (text or "").strip()
     low = t.lower()
@@ -730,7 +786,9 @@ def _infer_action_heuristic(text: str, forced_action: Optional[str] = None) -> s
 
 
 # Actions a keyword guess is not allowed to reach on its own.
-_IRREVERSIBLE_ACTIONS = frozenset({"delete_memory", "update_memory", "move_memory"})
+_IRREVERSIBLE_ACTIONS = frozenset(
+    {"delete_memory", "update_memory", "move_memory", "edit_lobe", "delete_lobe", "merge_lobes"}
+)
 
 
 def _safe_heuristic_action(action: str) -> str:
@@ -837,7 +895,7 @@ def _match_catalog_lobes(
 
 @dataclasses.dataclass
 class RouteDecision:
-    action: str  # chat | query | create_lobe | add_memory | update_memory | delete_memory | move_memory
+    action: str  # chat | query | create_lobe | edit_lobe | delete_lobe | merge_lobes | add_memory | update_memory | delete_memory | move_memory
     target_lobe_ids: List[str] = dataclasses.field(default_factory=list)
     source_lobe_id: str = ""
     missing_category_name: str = ""
@@ -1021,7 +1079,13 @@ def _build_history_digest(
             continue
         cap = user_chars if role == "user" else assistant_chars
         if len(body) > cap:
-            body = body[:cap] + "…"
+            if role == "assistant" and cap >= 120 and (
+                "原分类" in body[cap - 24 :] or "存储位置：" in body[cap - 24 :]
+            ):
+                head_n = max(84, cap - 36)
+                body = body[:head_n].rstrip() + " … " + body[-36:].lstrip()
+            else:
+                body = body[:cap] + "…"
         rows.append(f"- {'用户' if role == 'user' else '助手'}：{body}")
     recent_mem = _extract_recent_stored_memory_from_history(history)
     if recent_mem:
@@ -1114,6 +1178,10 @@ def _is_destructive_rewrite(old_text: str, new_text: str) -> bool:
 
 MEMORY_COMPOSE_MARK = "【记忆整理任务】"
 MOVE_PLAN_MARK = "【记忆迁移规划任务】"
+DELETE_PLAN_MARK = "【记忆删除核对规划任务】"
+EDIT_LOBE_PLAN_MARK = "【记忆路由编辑规划任务】"
+DELETE_LOBE_PLAN_MARK = "【记忆路由删除核对规划任务】"
+MERGE_LOBE_PLAN_MARK = "【记忆路由合并规划任务】"
 STORE_RECEIPT_MARK = "【记忆存储回执任务】"
 SCAN_JUDGE_MARK = "【循环路由·单类命中判定】"
 COMPOSE_SOURCE_BEGIN = "<<<用户原文开始>>>"
@@ -1368,15 +1436,19 @@ def _build_move_plan_prompt(
     current_model_name: str,
     candidate_engrams_by_lobe: Sequence[Tuple[str, str, Sequence[Dict[str, Any]]]],
     stage1_hint: Dict[str, Any],
+    all_engram_ids_by_lobe: Optional[Dict[str, List[int]]] = None,
 ) -> str:
     """
     Build the Stage-2 AI Move Planner prompt.
-    All migration decisions (whether to move at all, which source lobe & engram IDs to move,
+    All migration decisions (whether to move at all, which source lobe & engram IDs or entire
+    source category to move/merge, whether to delete the emptied source category after merging,
     and whether to move into an existing category or create a new category) are made 100% by the AI.
     """
     if catalog:
         cat_block = "\n".join(
-            f"- lobe_id={c['lobe_id']} | 名称={c['name']} | 条数={c['num_engrams']} | 简介={c['description'] or '(无简介)'}"
+            f"- lobe_id={c['lobe_id']} | 名称={c['name']} | "
+            f"类型={'项目记忆(项目名=' + str(c['project_name']) + ')' if c.get('project_name') else '通用记忆'} | "
+            f"条数={c['num_engrams']} | 简介={c['description'] or '(无简介)'}"
             for c in catalog
         )
     else:
@@ -1390,18 +1462,35 @@ def _build_move_plan_prompt(
         )
         other_block = f"【其他模型下的全局记忆分类（仅作排查参考，不可直接迁移）】\n{other_lines}\n\n"
 
+    id_map = all_engram_ids_by_lobe or {}
     if candidate_engrams_by_lobe:
         cand_parts: List[str] = []
         for lid, lname, rows in candidate_engrams_by_lobe:
+            full_ids = id_map.get(lid)
+            if full_ids is None:
+                full_ids = sorted(int(r["engram_id"]) for r in rows)
+            total_cnt = len(full_ids)
+            if not rows and total_cnt == 0:
+                cand_parts.append(
+                    f"分类「{lname}」（lobe_id={lid} · 当前共 0 条现存记忆）：\n  （当前分类已空，无待迁移记忆条目）"
+                )
+                continue
             if not rows:
                 continue
+            ids_preview = ", ".join(f"#{eid}" for eid in full_ids[:30])
+            if len(full_ids) > 30:
+                ids_preview += f" … 等共 {total_cnt} 条"
+            shown_note = f"，下方展示最近 {len(rows)} 条" if len(rows) < total_cnt else ""
             row_lines = []
             for r in rows:
                 txt = strip_unconfirmed_tag(str(r.get("raw_text") or "")).strip().replace("\n", " / ")
                 if len(txt) > 220:
                     txt = txt[:220] + "…"
                 row_lines.append(f"  - #{r['engram_id']}: {txt}")
-            cand_parts.append(f"分类「{lname}」（lobe_id={lid}）：\n" + "\n".join(row_lines))
+            cand_parts.append(
+                f"分类「{lname}」（lobe_id={lid} · 当前共 {total_cnt} 条现存记忆 · 现有编号=[{ids_preview}]{shown_note}）：\n"
+                + "\n".join(row_lines)
+            )
         cand_block = "\n".join(cand_parts) if cand_parts else "（当前模型各全局分类下暂无记忆条目）"
     else:
         cand_block = "（当前模型各全局分类下暂无记忆条目）"
@@ -1414,24 +1503,29 @@ def _build_move_plan_prompt(
     hint_json = json.dumps(stage1_hint, ensure_ascii=False)
     return (
         f"{MOVE_PLAN_MARK}\n"
-        "你是 NeuroQwen 的 AI 记忆迁移规划器。请严格基于用户当前请求、前文对话与实际记忆库内容，给出精准的迁移执行 JSON（只输出一个合法 JSON 对象，不要输出任何额外文字）。\n\n"
+        "你是 NeuroQwen 的 AI 记忆迁移规划器。请严格基于用户当前请求、前文对话与实际记忆库内容，给出精准的迁移执行 JSON（只输出一个合法 JSON 对象，不要输出任何额外文字；思考时直接核对下方目录与候选记忆编号，切勿逐条复述规则）。\n\n"
         "【核心规则】\n"
-        "1. **以用户当前最新指令为准（明确要移出/单建分类即执行 `confirm_move: true`）**：\n"
-        "   - 只要用户当前明确要求把已有记忆**移出/拿出来/移动过去/单独创建新分类存放/重新归类/更换分类**（例如「把它拿出来，单独创建一个分类」「创建新分类，移动过去」「把 #6 移到专门的书签分类」），**必须设 `confirm_move: true`**！\n"
+        "1. **以用户当前最新指令为准（明确要移出/单建分类/整类合并/全部迁移即执行 `confirm_move: true`）**：\n"
+        "   - 只要用户当前明确要求把已有记忆**移出/拿出来/移动过去/全部迁移过去/单独创建新分类存放/重新归类/更换分类/将两个记忆分类合并**（例如「把它拿出来，单独创建一个分类」「创建新分类，移动过去」「把 #6 移到专门的书签分类」「把这两个的记忆合并 A B」「全部迁移过去」），**必须设 `confirm_move: true`**！\n"
         "   - 用户的当前最新指令永远优先于前文旧消息或助手之前的回复：**严禁**以「这是复制不是移动」「原分类会丢失」「与前文存一下冲突」为由拒绝或反问用户！\n"
         "   - **仅在以下两种情况**才设 `confirm_move: false`（并在 `cancel_reply` 中简明说明原因）：\n"
-        "     (a) 用户当前根本没有要求移动或单独建类存放（例如只是在说「有重复的」「在 XX 原来有重复的」或普通问答）；\n"
+        "     (a) 用户当前根本没有要求移动、合并分类或单独建类存放（例如只是在说「有重复的」「在 XX 原来有重复的」或普通问答）；\n"
         "     (b) 要移动的原分类不在【当前模型全局记忆分类目录】中（例如位于【其他模型下的全局记忆分类】下）。\n"
-        "2. **精准确定源分类与源记忆编号**：\n"
-        "   - `source_lobe_id` 必须是【当前模型全局记忆分类目录】中真实存在的 `lobe_id`；\n"
-        "   - `source_engram_ids` 是要移出的整数记忆编号数组（如 `[6]`），每个编号都必须在【候选源记忆列表】对应分类中真实存在。\n"
+        "2. **精准区分「指定条目移动」与「整类全量迁移 / 记忆分类合并」**：\n"
+        "   - `source_lobe_id` 必须是【当前模型全局记忆分类目录】中真实存在的被迁出原分类 `lobe_id`；\n"
+        "   - **记忆分类合并 / 整类全量迁移**：当用户要求**把两个记忆分类合并**（如「把这两个的记忆合并 A B」「把 A 合并到 B 上面」），或要求把原分类中的记忆**全部迁移过去 / 剩余全部移过去**（如「全部迁移过去」「把 A 下的所有记忆移到 B」）时：\n"
+        "     * 必须设 `\"move_all_from_source\": true`（系统会自动一次性完整迁出 `source_lobe_id` 下的**全部现存记忆**并自动去重，无需受限于预览条数，`source_engram_ids` 填现有编号或 `[]` 均可）；\n"
+        "     * 若用户意图是**合并两个分类**（含前文正在合并两个分类、本轮接着说「全部迁移过去」继续完成合并，或明确要求合并后删掉旧分类），设 `\"delete_source_lobe\": true`（原分类记忆全部迁空后自动移除空的冗余原分类）；若仅迁移全部记忆但需保留空分类，则设 `\"delete_source_lobe\": false`；\n"
+        "     * **合并方向**：若用户指明了方向（如「把 A 合并到 B」「从 A 移到 B」），A 为 `source_lobe_id`、B 为 `dest_lobe_id`；若仅并列给出两个分类（如「把这两个的记忆合并\\nA\\nB」），默认将**第一个分类 A** 作为 `source_lobe_id`、**第二个分类 B** 作为 `dest_lobe_id`（若其中仅有一个为已绑定项目的「项目记忆」，则优先保留该项目记忆分类作为 `dest_lobe_id`）。\n"
+        "   - **指定单条/多条记忆移动**：当用户只要求移动特定某条或某几条记忆（如「把刚才那条移到 XX」「把 #6 移到书签」「把它拿出来，单独创建一个分类」）时，必须设 `\"move_all_from_source\": false` 且 `\"delete_source_lobe\": false`，并在 `source_engram_ids` 中填入【候选源记忆列表】对应原分类 `现有编号` 中真实存在的整数编号（前文已移走删除的旧编号切勿再填）。\n"
         "3. **自主判别目标位置（已有分类 vs 创建新分类）**：\n"
-        "   - 若目录中存在除 `source_lobe_id` 之外、主题真正对口的已有分类（且用户未要求新建分类），将其精确 `lobe_id` 填入 `dest_lobe_id`，`new_lobe_name` 留空 `\"\"`；\n"
+        "   - 若目录中存在除 `source_lobe_id` 之外、主题真正对口或用户明确指定的目标分类，将其精确 `lobe_id` 填入 `dest_lobe_id`，`new_lobe_name` 留空 `\"\"`；\n"
         "   - 若目录中没有真正对口的目标分类，或用户明确要求单独创建新分类，将 `dest_lobe_id` 留空 `\"\"`，并给出准确简洁的 `new_lobe_name` 与 `new_lobe_description`（60~140 字）；\n"
         "   - `dest_lobe_id` **绝不能**等于 `source_lobe_id`。\n\n"
         "【正反例参考】\n"
-        '- 正例（用户说「把它拿出来，单独创建一个分类」或「创建新分类，移动过去」）：{"confirm_move":true,"reason":"用户明确要求将原分类中的 #6 移出并新建专属分类存放","source_lobe_id":"v9lobe_misc","source_engram_ids":[6],"dest_lobe_id":"","new_lobe_name":"个人书签与工具收藏","new_lobe_description":"专门收藏用户保存的常用网站书签、在线工具与资源链接。","cancel_reply":""}\n'
-        '- 反例（用户只说「在原分类里原来有重复的」）：{"confirm_move":false,"reason":"用户仅在反馈存在重复记录，未要求反向迁移","source_lobe_id":"","source_engram_ids":[],"dest_lobe_id":"","new_lobe_name":"","new_lobe_description":"","cancel_reply":"您是在指出原分类存在重复记录，未执行迁移操作。如需删除重复项请直接说明。"}\n\n'
+        '- 正例1（用户说「把它拿出来，单独创建一个分类」或「创建新分类，移动过去」）：{"confirm_move":true,"reason":"用户明确要求将原分类中的 #6 移出并新建专属分类存放","source_lobe_id":"v9lobe_misc","source_engram_ids":[6],"move_all_from_source":false,"delete_source_lobe":false,"dest_lobe_id":"","new_lobe_name":"个人书签与工具收藏","new_lobe_description":"专门收藏用户保存的常用网站书签、在线工具与资源链接。","cancel_reply":""}\n'
+        '- 正例2（用户说「把这两个的记忆合并 neuroqwen-memory neuroqwen_v9」或前文合并剩余后说「全部迁移过去」）：{"confirm_move":true,"reason":"用户明确要求将 neuroqwen-memory 分类合并至 neuroqwen_v9，需整类全量迁出并在清空后移除原冗余分类","source_lobe_id":"v9lobe_5642efe0","source_engram_ids":[],"move_all_from_source":true,"delete_source_lobe":true,"dest_lobe_id":"v9lobe_60b4c23f","new_lobe_name":"","new_lobe_description":"","cancel_reply":""}\n'
+        '- 反例（用户只说「在原分类里原来有重复的」）：{"confirm_move":false,"reason":"用户仅在反馈存在重复记录，未要求反向迁移","source_lobe_id":"","source_engram_ids":[],"move_all_from_source":false,"delete_source_lobe":false,"dest_lobe_id":"","new_lobe_name":"","new_lobe_description":"","cancel_reply":"您是在指出原分类存在重复记录，未执行迁移操作。如需删除重复项请直接说明。"}\n\n'
         f"【当前运行的底座模型】{current_model_name}\n\n"
         f"【当前模型全局记忆分类目录】\n{cat_block}\n\n"
         f"{other_block}"
@@ -1440,7 +1534,273 @@ def _build_move_plan_prompt(
         f"{hist_block}"
         f"【用户当前请求】\n{(user_text or '').strip()}\n\n"
         "【输出 JSON】\n"
-        '{"confirm_move":true,"reason":"","source_lobe_id":"","source_engram_ids":[],"dest_lobe_id":"","new_lobe_name":"","new_lobe_description":"","cancel_reply":""}'
+        '{"confirm_move":true,"reason":"","source_lobe_id":"","source_engram_ids":[],"move_all_from_source":false,"delete_source_lobe":false,"dest_lobe_id":"","new_lobe_name":"","new_lobe_description":"","cancel_reply":""}'
+    )
+
+
+def _fmt_age_zh(ts: float, now: float) -> str:
+    if not ts or ts <= 0:
+        return "时间未知"
+    diff = max(0.0, float(now) - float(ts))
+    if diff < 120:
+        return "刚刚"
+    if diff < 3600:
+        return f"{int(diff // 60)}分钟前"
+    if diff < 86400:
+        return f"{int(diff // 3600)}小时前"
+    return f"{int(diff // 86400)}天前"
+
+
+def _build_delete_plan_prompt(
+    user_text: str,
+    *,
+    lobe_id: str,
+    lobe_name: str,
+    lobe_desc: str,
+    rows: Sequence[Dict[str, Any]],
+    total_count: int,
+    now_ts: float,
+    history_digest: str,
+    stage1_hint: Dict[str, Any],
+) -> str:
+    """
+    Stage-2 AI Delete Planner prompt: presents EVERY actual engram in the target category
+    with exact `#id`, creation/update timestamps, relative age, and full/bounded text so
+    deletion/cleanup decisions (single, batch, or safe cancel+clarify) are verified against
+    real DB contents instead of blindly trusting a Stage-1 capsule snippet guess.
+    """
+    now_str = _iso_ts(now_ts)
+    if rows:
+        item_lines: List[str] = []
+        for r in rows:
+            eid = int(r["engram_id"])
+            c_ts = float(r.get("created_at") or 0.0)
+            u_ts = float(r.get("updated_at") or c_ts)
+            c_str = _iso_ts(c_ts) if c_ts > 0 else "未知"
+            u_str = _iso_ts(u_ts) if u_ts > 0 else c_str
+            age = _fmt_age_zh(u_ts or c_ts, now_ts)
+            txt = strip_unconfirmed_tag(str(r.get("raw_text") or "")).strip().replace("\n", " / ")
+            if len(txt) > 320:
+                txt = txt[:320] + "…"
+            item_lines.append(
+                f"  - #{eid} | 创建={c_str} | 更新={u_str} ({age}) | 内容：{txt}"
+            )
+        rows_block = "\n".join(item_lines)
+        shown_note = f"（共 {total_count} 条，以下按时间从旧到新展示 {len(rows)} 条）"
+    else:
+        rows_block = "  （当前分类没有任何记忆条目）"
+        shown_note = "（共 0 条）"
+
+    hist_block = (
+        f"【前文对话】\n{history_digest.strip()}\n\n"
+        if history_digest.strip()
+        else ""
+    )
+    hint_json = json.dumps(stage1_hint, ensure_ascii=False)
+    return (
+        f"{DELETE_PLAN_MARK}\n"
+        "你是 NeuroQwen 记忆删除核对规划器。只输出一个合法 JSON 对象，不要输出任何额外文字。\n"
+        "你的职责：在真正执行不可逆删除之前，逐条核对目标分类里的**全部真实记忆内容与时间戳**，精准判断应该删除哪几条，或为了防误删而拒绝并列出候选请用户确认。\n\n"
+        "【核心铁律】\n"
+        "1. **严格核对真实内容与时间**：\n"
+        "   - 只能从下方【分类现存全部记忆】中选择真实存在的整数编号填入 `delete_engram_ids`（支持单条如 `[0]`，也支持批量清理如 `[0, 2, 5]`）；\n"
+        "   - **严禁误删**：绝不能仅因为某条记录的字面重复了用户的话就误删，也绝不能忽略用户真正想清理的旧历史记录；\n"
+        "   - 请仔细比对【当前时间】、各条记忆的【创建时间/更新时间/距今时长】以及【内容语义】来判断是否符合用户的清理/删除条件。\n"
+        "2. **何时执行 (`confirm_delete: true`) vs 何时暂停请用户确认 (`confirm_delete: false`)**：\n"
+        "   - 若分类中明确存在符合用户删除/清理条件的记录（例如明确指定的主题/事件、明显过期的旧历史任务、前文刚明确指出的错误/重复记录），设 `confirm_delete: true` 并把所有应删编号填入 `delete_engram_ids`；\n"
+        "   - 若分类中没有任何记录符合条件，或者多条记录都很新/均为未完成的重要待办、无法准确界定用户口中「旧的/不需要的」具体指哪几条（存在误删重要记忆风险），**必须设 `confirm_delete: false`**、`delete_engram_ids: []`，并在 `cancel_reply` 中清晰列出当前分类里各条记忆的 `#编号`、时间与简短摘要，请用户直接回复要删除的 `#编号`（例如「删除 #0」）。\n\n"
+        f"【当前时间】{now_str}\n"
+        f"【目标记忆分类】名称=「{lobe_name}」 | lobe_id={lobe_id} | 简介={lobe_desc or '(无简介)'}\n"
+        f"【分类现存全部记忆】{shown_note}\n{rows_block}\n\n"
+        f"【阶段 1 初步路由参考（仅供参考，可能未看到全部记忆，请以本页完整列表为准）】\n{hint_json}\n\n"
+        f"{hist_block}"
+        f"【用户当前请求】\n{(user_text or '').strip()}\n\n"
+        "【输出 JSON】\n"
+        '{"confirm_delete":true,"reason":"","delete_engram_ids":[],"cancel_reply":""}'
+    )
+
+
+def _format_route_catalog_and_samples(
+    catalog: Sequence[Dict[str, Any]],
+    other_model_lobes: Sequence[Dict[str, Any]],
+    candidate_engrams_by_lobe: Sequence[Tuple[str, str, int, Sequence[Dict[str, Any]]]],
+) -> Tuple[str, str, str]:
+    """Format live global catalog, other-model lobes, and bounded candidate memory previews for Stage-2 route planners."""
+    if catalog:
+        cat_lines: List[str] = []
+        for c in catalog:
+            proj = c.get("project_name") or ""
+            kind = f"项目记忆({proj})" if proj else "全局记忆"
+            kb = c.get("kv_bits")
+            mode_s = f"{c.get('index_mode', '')}({kb}-bit)" if c.get("index_mode") == "kv_budget" and kb else str(c.get("index_mode", ""))
+            cat_lines.append(
+                f"- lobe_id={c['lobe_id']} | 名称=「{c['name']}」 | 类型={kind} | 架构={mode_s} | "
+                f"记忆数={c['num_engrams']} | 简介={c['description'] or '(无简介)'}"
+            )
+        cat_block = "\n".join(cat_lines)
+    else:
+        cat_block = "(当前模型下无全局记忆路由)"
+
+    other_block = ""
+    if other_model_lobes:
+        o_lines = [
+            f"- lobe_id={o['lobe_id']} | 名称=「{o['name']}」 | 绑定模型={o['model_name']}"
+            for o in other_model_lobes
+        ]
+        other_block = (
+            "【其他底座模型下的记忆路由（当前未加载，严禁作为操作目标；若用户提及这些路由请说明需先切换对应模型）】\n"
+            + "\n".join(o_lines)
+            + "\n\n"
+        )
+
+    sample_lines: List[str] = []
+    for lid, lname, total_n, rows in candidate_engrams_by_lobe:
+        sample_lines.append(f"### 候选路由「{lname}」(lobe_id={lid}，共 {total_n} 条记忆)：")
+        if not rows:
+            sample_lines.append("  （当前无记忆条目）")
+        else:
+            for r in rows:
+                txt = strip_unconfirmed_tag(str(r.get("raw_text") or "")).strip().replace("\n", " / ")
+                if len(txt) > 180:
+                    txt = txt[:180] + "…"
+                sample_lines.append(f"  - #{r['engram_id']}：{txt}")
+            if total_n > len(rows):
+                sample_lines.append(f"  - …（共 {total_n} 条，仅展示前 {len(rows)} 条预览）")
+    sample_block = "\n".join(sample_lines) if sample_lines else "(无候选路由预览)"
+    return cat_block, other_block, sample_block
+
+
+def _build_edit_lobe_plan_prompt(
+    user_text: str,
+    *,
+    history_digest: str,
+    catalog: Sequence[Dict[str, Any]],
+    other_model_lobes: Sequence[Dict[str, Any]],
+    current_model_name: str,
+    candidate_engrams_by_lobe: Sequence[Tuple[str, str, int, Sequence[Dict[str, Any]]]],
+    stage1_hint: Dict[str, Any],
+) -> str:
+    """Stage-2 AI Route Edit Planner: verify target route & compute exact new name and/or description."""
+    cat_block, other_block, sample_block = _format_route_catalog_and_samples(
+        catalog, other_model_lobes, candidate_engrams_by_lobe
+    )
+    hist_block = f"【前文对话】\n{history_digest.strip()}\n\n" if history_digest.strip() else ""
+    hint_json = json.dumps(stage1_hint, ensure_ascii=False)
+    return (
+        f"{EDIT_LOBE_PLAN_MARK}\n"
+        "你是 NeuroQwen 记忆路由编辑规划器。只输出一个合法 JSON 对象，不要输出任何额外文字。\n"
+        "你的职责：核对当前全局记忆路由目录、候选路由的现有名称/简介及其中存放的记忆内容，精准决定是否执行记忆路由编辑（重命名路由标题、修改/补充/重写路由简介）。\n\n"
+        "【核心规则】\n"
+        "1. **意图核查**：\n"
+        "   - 只有当用户明确要求**重命名某个记忆路由/分类**或**修改/更新/补充/重写其简介描述**时，设 `confirm_edit: true`；\n"
+        "   - 若用户只是询问路由简介、讨论命名想法、或实际想修改的是分类内的某条具体记忆正文（而不是路由本身的标题/简介），或目标路由不明确/不存在于当前模型下，设 `confirm_edit: false`，并在 `cancel_reply` 中清晰说明原因或列出候选路由请用户确认。\n"
+        "2. **精准字段输出**：\n"
+        "   - `target_lobe_id` 必须是上方【当前模型全局记忆路由目录】中真实存在的精确 `lobe_id`；\n"
+        "   - `new_name`：仅当用户要求重命名时填写新名称（简洁明确，不带书名号或多余引号）；若用户只改简介不改名，必须留空 `\"\"`；\n"
+        "   - `new_description`：仅当用户要求修改/补充/重写简介时填写新的完整简介（60~260 字，若用户要求「补充」某项说明请把原有简介与新增说明自然融合为完整简介；若用户要求根据内容重写简介，请结合下方【候选路由记忆预览】撰写准确简介）；若用户只改名不改简介，必须留空 `\"\"`；\n"
+        "   - 严禁编造不存在的 `lobe_id`，严禁将路由改名成目录中已存在的另一个路由名称。\n\n"
+        "【正反例参考】\n"
+        '- 正例1（仅重命名）：{"confirm_edit":true,"reason":"用户明确要求将旧分类重命名为后端架构设计","target_lobe_id":"v9lobe_arch","new_name":"后端架构设计","new_description":"","cancel_reply":""}\n'
+        '- 正例2（重命名 + 修改简介）：{"confirm_edit":true,"reason":"用户要求重命名并更新路由简介以涵盖部署脚本","target_lobe_id":"v9lobe_ops","new_name":"运维与部署手册","new_description":"记录服务器环境配置、Docker/CI 部署脚本、故障排查步骤与线上变更规范。","cancel_reply":""}\n'
+        '- 反例（目标模糊）：{"confirm_edit":false,"reason":"用户未指明要修改哪个记忆路由的简介","target_lobe_id":"","new_name":"","new_description":"","cancel_reply":"请指明需要重命名或修改简介的具体记忆路由名称。"}\n\n'
+        f"【当前运行的底座模型】{current_model_name}\n\n"
+        f"【当前模型全局记忆路由目录】\n{cat_block}\n\n"
+        f"{other_block}"
+        f"【候选路由记忆预览】\n{sample_block}\n\n"
+        f"【阶段 1 初步路由参考】\n{hint_json}\n\n"
+        f"{hist_block}"
+        f"【用户当前请求】\n{(user_text or '').strip()}\n\n"
+        "【输出 JSON】\n"
+        '{"confirm_edit":true,"reason":"","target_lobe_id":"","new_name":"","new_description":"","cancel_reply":""}'
+    )
+
+
+def _build_delete_lobe_plan_prompt(
+    user_text: str,
+    *,
+    history_digest: str,
+    catalog: Sequence[Dict[str, Any]],
+    other_model_lobes: Sequence[Dict[str, Any]],
+    current_model_name: str,
+    candidate_engrams_by_lobe: Sequence[Tuple[str, str, int, Sequence[Dict[str, Any]]]],
+    stage1_hint: Dict[str, Any],
+) -> str:
+    """Stage-2 AI Route Deletion Planner: high-risk verification before deleting entire route(s) & KV Cache."""
+    cat_block, other_block, sample_block = _format_route_catalog_and_samples(
+        catalog, other_model_lobes, candidate_engrams_by_lobe
+    )
+    hist_block = f"【前文对话】\n{history_digest.strip()}\n\n" if history_digest.strip() else ""
+    hint_json = json.dumps(stage1_hint, ensure_ascii=False)
+    return (
+        f"{DELETE_LOBE_PLAN_MARK}\n"
+        "你是 NeuroQwen 记忆路由删除核对规划器。只输出一个合法 JSON 对象，不要输出任何额外文字。\n"
+        "你的职责：在执行不可逆的整路由物理删除（会彻底删除路由目录、全部记忆原文、KV Cache/索引与感知胶囊）之前，严格核对用户意图与目标记忆路由。\n\n"
+        "【核心铁律】\n"
+        "1. **严防误删**：\n"
+        "   - 只有当用户**明确要求删除某个（或明确列举的多个）记忆路由/记忆分类本身**时，才设 `confirm_delete_lobe: true` 并把精确 `lobe_id` 填入 `target_lobe_ids`；\n"
+        "   - 若用户实际只想删除分类里的某一条/某几条记忆（而非删掉整个路由），或用户只是抱怨/询问是否该删、或措辞含糊无法唯一确定是哪个路由、或目标路由属于其他模型，**必须设 `confirm_delete_lobe: false`**、`target_lobe_ids: []`，并在 `cancel_reply` 中清晰列出候选路由的名称、ID 与记忆条数请用户确认；\n"
+        "   - `target_lobe_ids` 只能包含下方【当前模型全局记忆路由目录】中真实存在的 `lobe_id`。\n\n"
+        "【正反例参考】\n"
+        '- 正例（明确删除指定路由）：{"confirm_delete_lobe":true,"reason":"用户明确要求彻底删除临时测试路由","target_lobe_ids":["v9lobe_tmp01"],"cancel_reply":""}\n'
+        '- 反例（目标含糊）：{"confirm_delete_lobe":false,"reason":"用户未指明具体要删除哪个不用的路由","target_lobe_ids":[],"cancel_reply":"删除整个记忆路由不可恢复，请明确指明要删除的路由名称（当前目录包含：…）。"}\n\n'
+        f"【当前运行的底座模型】{current_model_name}\n\n"
+        f"【当前模型全局记忆路由目录】\n{cat_block}\n\n"
+        f"{other_block}"
+        f"【候选路由记忆预览】\n{sample_block}\n\n"
+        f"【阶段 1 初步路由参考】\n{hint_json}\n\n"
+        f"{hist_block}"
+        f"【用户当前请求】\n{(user_text or '').strip()}\n\n"
+        "【输出 JSON】\n"
+        '{"confirm_delete_lobe":true,"reason":"","target_lobe_ids":[],"cancel_reply":""}'
+    )
+
+
+def _build_merge_lobe_plan_prompt(
+    user_text: str,
+    *,
+    history_digest: str,
+    catalog: Sequence[Dict[str, Any]],
+    other_model_lobes: Sequence[Dict[str, Any]],
+    current_model_name: str,
+    candidate_engrams_by_lobe: Sequence[Tuple[str, str, int, Sequence[Dict[str, Any]]]],
+    stage1_hint: Dict[str, Any],
+) -> str:
+    """Stage-2 AI Route Merge Planner: verify source route(s) -> destination route direct KV Cache merge."""
+    cat_block, other_block, sample_block = _format_route_catalog_and_samples(
+        catalog, other_model_lobes, candidate_engrams_by_lobe
+    )
+    hist_block = f"【前文对话】\n{history_digest.strip()}\n\n" if history_digest.strip() else ""
+    hint_json = json.dumps(stage1_hint, ensure_ascii=False)
+    return (
+        f"{MERGE_LOBE_PLAN_MARK}\n"
+        "你是 NeuroQwen 记忆路由合并规划器。只输出一个合法 JSON 对象，不要输出任何额外文字。\n"
+        "你的职责：核对当前模型下的全部全局记忆路由与内容，精准决定是否执行记忆路由合并。\n"
+        "【系统执行机制说明】确认合并后，系统会将 `source_lobe_ids` 中每个源路由的全部数据与 KV Cache / 索引**零遗漏地直接迁移合并**到 `dest_lobe_id` 的 KV Cache / 索引上，随后**彻底删除旧源路由及其旧的 KV Cache**。\n\n"
+        "【核心规则】\n"
+        "1. **意图与方向核对**：\n"
+        "   - 只有当用户明确要求将某个（或多个）记忆路由合并到另一个记忆路由时，设 `confirm_merge: true`；\n"
+        "   - 明确区分合并方向：\n"
+        "     * 「把 A 合并到 B」「把 A 并入 B」「将 A 和 B 合并，保留 B」→ `source_lobe_ids: [A]`，`dest_lobe_id: B`；\n"
+        "     * 「把 A、B 都合到 C」→ `source_lobe_ids: [A, B]`，`dest_lobe_id: C`；\n"
+        "     * 「把这两个路由合并 A B」未明确保留哪一个时，若名称/语义有明确主次（如新版/主库 vs 旧版/临时库）以主库为 `dest_lobe_id`，否则以第二个为 `dest_lobe_id`、第一个为 `source_lobe_ids`；\n"
+        "   - `source_lobe_ids` 与 `dest_lobe_id` 必须是【当前模型全局记忆路由目录】中真实存在的精确 `lobe_id`，且 `dest_lobe_id` **绝不能**出现在 `source_lobe_ids` 中；\n"
+        "   - 若用户要求合并的路由不存在于当前模型（例如绑定在其他模型下），或目标模糊存在高误合风险，或用户并未要求合并，必须设 `confirm_merge: false` 并在 `cancel_reply` 中清晰说明。\n"
+        "2. **合并后重命名 / 简介更新（可选）**：\n"
+        "   - 仅当用户明确要求合并后给目标路由改名时填 `new_dest_name`，否则留空 `\"\"`；\n"
+        "   - 仅当用户明确要求合并后修改或汇总更新目标路由简介时填 `new_dest_description`，否则留空 `\"\"`。\n\n"
+        "【正反例参考】\n"
+        '- 正例1（A 合并到 B）：{"confirm_merge":true,"reason":"用户明确要求将旧路由 A 合并至目标路由 B，全量迁移数据与 KV Cache 后删除旧路由 A","source_lobe_ids":["v9lobe_old"],"dest_lobe_id":"v9lobe_new","new_dest_name":"","new_dest_description":"","cancel_reply":""}\n'
+        '- 正例2（多源合并并改名）：{"confirm_merge":true,"reason":"用户要求将 A、B 合并到 C 并改名为统一项目记忆","source_lobe_ids":["v9lobe_a","v9lobe_b"],"dest_lobe_id":"v9lobe_c","new_dest_name":"统一项目记忆","new_dest_description":"","cancel_reply":""}\n'
+        '- 反例（跨模型或模糊）：{"confirm_merge":false,"reason":"目标路由绑定在其他模型下，无法直接合并 KV Cache","source_lobe_ids":[],"dest_lobe_id":"","new_dest_name":"","new_dest_description":"","cancel_reply":"检测到所选路由不属于当前加载的模型，无法直接合并不同模型的 KV Cache，请确认路由归属。"}\n\n'
+        f"【当前运行的底座模型】{current_model_name}\n\n"
+        f"【当前模型全局记忆路由目录】\n{cat_block}\n\n"
+        f"{other_block}"
+        f"【候选路由记忆预览】\n{sample_block}\n\n"
+        f"【阶段 1 初步路由参考】\n{hint_json}\n\n"
+        f"{hist_block}"
+        f"【用户当前请求】\n{(user_text or '').strip()}\n\n"
+        "【输出 JSON】\n"
+        '{"confirm_merge":true,"reason":"","source_lobe_ids":[],"dest_lobe_id":"","new_dest_name":"","new_dest_description":"","cancel_reply":""}'
     )
 
 
@@ -1519,11 +1879,69 @@ class CoreRouterManager:
         # mirrors the Settings card onto it (see `set_new_lobe_defaults`); until
         # then it is the engine's own default.
         self.new_lobe_defaults: Dict[str, Any] = default_new_lobe_format()
+        # Constant-size per-route capsule GDN enhancement layer depth (`off` | `top4` | `all`).
+        self.router_capsule_gdn_mode: str = ROUTER_CAPSULE_GDN_MODE_DEFAULT
 
     def set_new_lobe_defaults(self, raw: Any) -> Dict[str, Any]:
         """Mirror the hub's configured default storage format onto this router."""
         self.new_lobe_defaults = normalize_new_lobe_format(raw)
         return dict(self.new_lobe_defaults)
+
+    def set_capsule_gdn_mode(self, mode: Any, engine: Any = None) -> str:
+        """Mirror the hub's configured route-capsule GDN depth onto router and engine."""
+        self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(mode)
+        if engine is not None and hasattr(engine, "set_router_capsule_gdn_mode"):
+            engine.set_router_capsule_gdn_mode(self.router_capsule_gdn_mode)
+        return self.router_capsule_gdn_mode
+
+    def rebuild_router_capsules(
+        self,
+        engine: Any,
+        *,
+        gdn_mode: Optional[str] = None,
+        force_rebuild: bool = True,
+    ) -> Dict[str, Any]:
+        """Rebuild/update constant-size perception capsules for all existing global categories."""
+        if gdn_mode is not None:
+            self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(gdn_mode)
+        if engine is None or not hasattr(engine, "sync_router_capsules"):
+            return {
+                "ok": False,
+                "gdn_mode": self.router_capsule_gdn_mode,
+                "loaded_count": 0,
+                "global_count": 0,
+                "total_mb": 0.0,
+            }
+        stats = engine.sync_router_capsules(
+            gdn_mode=self.router_capsule_gdn_mode, force_rebuild=force_rebuild
+        )
+        return {"ok": True, **stats}
+
+    def rebuild_router_capsules_stream(
+        self,
+        engine: Any,
+        *,
+        gdn_mode: Optional[str] = None,
+        force_rebuild: bool = True,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """Streaming rebuild of all existing global categories' constant-size capsules."""
+        if gdn_mode is not None:
+            self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(gdn_mode)
+        if engine is None or not hasattr(engine, "rebuild_router_capsules_stream"):
+            yield {
+                "stage": "done",
+                "ok": True,
+                "total": 0,
+                "done": 0,
+                "gdn_mode": self.router_capsule_gdn_mode,
+                "loaded_count": 0,
+                "global_count": 0,
+                "total_mb": 0.0,
+            }
+            return
+        yield from engine.rebuild_router_capsules_stream(
+            gdn_mode=self.router_capsule_gdn_mode, force_rebuild=force_rebuild
+        )
 
     def router_lobe_id_for_model(self, model_path: str) -> str:
         norm = str(Path(model_path).expanduser().resolve()) if model_path else "default"
@@ -1590,6 +2008,9 @@ class CoreRouterManager:
             if not engine._is_lobe_compatible_with_path(info, engine.current_model_path):
                 continue
             cnt = len(engine.doc_timestamps.get(lid, {}))
+            caps_map = getattr(engine, "router_capsules", None) or {}
+            cap_obj = caps_map.get(lid) if isinstance(caps_map, dict) else None
+            cap_ready = bool(cap_obj is not None and getattr(cap_obj, "ready", False))
             out.append(
                 {
                     "lobe_id": lid,
@@ -1605,6 +2026,27 @@ class CoreRouterManager:
                         engine.is_lobe_loaded_in_ram(lid)
                         if hasattr(engine, "is_lobe_loaded_in_ram")
                         else False
+                    ),
+                    "capsule_ready": cap_ready,
+                    "capsule_mb": (
+                        round(float(cap_obj.total_nbytes) / (1024**2), 2)
+                        if cap_ready
+                        else 0.0
+                    ),
+                    "capsule_gdn_layers": (
+                        len(getattr(cap_obj, "gdn_state_q", {}) or {})
+                        if cap_ready
+                        else 0
+                    ),
+                    "capsule_proto_count": (
+                        int(getattr(cap_obj, "proto_count", 0))
+                        if cap_ready
+                        else 0
+                    ),
+                    "capsule_key_slots": (
+                        int(getattr(cap_obj, "key_slots", 0))
+                        if cap_ready
+                        else 0
                     ),
                 }
             )
@@ -1638,11 +2080,19 @@ class CoreRouterManager:
             and (not meta.get("exists") or meta.get("needs_rebuild") or int(meta.get("kv_bits", 0) or 0) != 3)
         )
         if not force and not needs_compile and self._last_catalog_sig.get(router_lid) == sig:
+            cap_stats = (
+                engine.sync_router_capsules(
+                    gdn_mode=self.router_capsule_gdn_mode, force_rebuild=False
+                )
+                if hasattr(engine, "sync_router_capsules")
+                else None
+            )
             return {
                 "ok": True,
                 "router_lobe_id": router_lid,
                 "synced": False,
                 "global_count": len(catalog),
+                "capsules": cap_stats,
             }
 
         desired_entries: Dict[str, str] = {}
@@ -1710,12 +2160,20 @@ class CoreRouterManager:
                 for _ in engine.distill_global_intuition_stream(lobe_id=router_lid, force_rebuild=True):
                     pass
 
+        cap_stats = (
+            engine.sync_router_capsules(
+                gdn_mode=self.router_capsule_gdn_mode, force_rebuild=force
+            )
+            if hasattr(engine, "sync_router_capsules")
+            else None
+        )
         self._last_catalog_sig[router_lid] = sig
         return {
             "ok": True,
             "router_lobe_id": router_lid,
             "synced": bool(mutated or force or needs_compile),
             "global_count": len(catalog),
+            "capsules": cap_stats,
         }
 
     def get_router_status(self, engine: Any, idle_unload_seconds: int = DEFAULT_IDLE_UNLOAD_SECONDS) -> Dict[str, Any]:
@@ -1727,6 +2185,17 @@ class CoreRouterManager:
                 "global_lobes": [],
                 "loaded_global_lobes": [],
                 "idle_unload_seconds": int(idle_unload_seconds),
+                "router_capsule_gdn_mode": self.router_capsule_gdn_mode,
+                "capsules": {
+                    "gdn_mode": self.router_capsule_gdn_mode,
+                    "effective_gdn_mode": self.router_capsule_gdn_mode,
+                    "has_gdn_layers": False,
+                    "gdn_total_layers": 0,
+                    "gdn_selected_layers": 0,
+                    "loaded_count": 0,
+                    "global_count": 0,
+                    "total_mb": 0.0,
+                },
             }
         router_lid = self.find_router_lobe_id(engine)
         router_info = engine.lobes.get(router_lid) if router_lid else None
@@ -1766,7 +2235,74 @@ class CoreRouterManager:
             "global_lobes": catalog,
             "loaded_global_lobes": loaded,
             "idle_unload_seconds": int(idle_unload_seconds),
+            "router_capsule_gdn_mode": self.router_capsule_gdn_mode,
+            "capsules": (
+                engine.get_router_capsule_stats()
+                if hasattr(engine, "get_router_capsule_stats")
+                else {
+                    "gdn_mode": self.router_capsule_gdn_mode,
+                    "effective_gdn_mode": self.router_capsule_gdn_mode,
+                    "has_gdn_layers": False,
+                    "gdn_total_layers": 0,
+                    "gdn_selected_layers": 0,
+                    "loaded_count": 0,
+                    "global_count": len(catalog),
+                    "total_mb": 0.0,
+                }
+            ),
         }
+
+    @staticmethod
+    def _format_capsule_probe_context(
+        probe: Optional[Dict[str, Any]],
+    ) -> Tuple[str, str]:
+        """Build (prompt_context, thinking_trace) from `engine.probe_router_capsules(...)`."""
+        if not probe or not probe.get("ok") or int(probe.get("probed_count", 0)) <= 0:
+            return "", ""
+        rankings = list(probe.get("rankings") or [])
+        tot_mb = float(probe.get("total_capsule_mb") or 0.0)
+        ms = float(probe.get("elapsed_ms") or 0.0)
+        gdn_mode = str(probe.get("gdn_mode") or ROUTER_CAPSULE_GDN_MODE_DEFAULT)
+        has_gdn = bool(probe.get("has_gdn_signal"))
+        gdn_tag = (
+            f"A通用+B({gdn_mode} GDN)"
+            if has_gdn
+            else "A通用(深层隐藏态原型+2-bit语义Key)"
+        )
+        activated = [r for r in rankings if r.get("level") in ("strong", "weak")]
+        if not activated:
+            trace = (
+                f"🧬 恒定压缩路由胶囊神经探针（{probe.get('probed_count', 0)} 个独立路由胶囊全量并发探测 · "
+                f"{tot_mb:.1f} MB · {gdn_tag} · {_fmt_ms(ms)}）：全部处于静息态（未检测到强内容共振）\n"
+            )
+            prompt_ctx = (
+                f"- 已并发探测全部 {probe.get('probed_count', 0)} 个全局分类各自的独立恒定压缩记忆胶囊（{gdn_tag}）："
+                "全部处于静息态，未检测到特定分类内容的明显共振。"
+            )
+            return prompt_ctx, trace
+
+        p_lines: List[str] = []
+        t_lines: List[str] = [
+            f"🧬 恒定压缩路由胶囊神经探针（{probe.get('probed_count', 0)} 个独立路由胶囊全量并发探测 · "
+            f"{tot_mb:.1f} MB · {gdn_tag} · {_fmt_ms(ms)}）："
+        ]
+        for r in activated[:5]:
+            lvl_lbl = "强共振" if r.get("level") == "strong" else "弱共振"
+            chs = [f"H={r.get('hidden_diff', 0):.3f}", f"K2={r.get('key_gain', 0):.3f}"]
+            if has_gdn:
+                chs.append(f"GDN={r.get('gdn_gain', 0):.3f}")
+            ch_str = ", ".join(chs)
+            snips = list(r.get("evidence_snippets") or [])
+            snip_txt = (" | 命中记忆线索：" + "；".join(snips)) if snips else ""
+            p_lines.append(
+                f"- lobe_id={r['lobe_id']} | 名称={r['name']} | 感知={lvl_lbl} "
+                f"(综合={r.get('score', 0):.2f}, Z={r.get('z_score', 0):.2f}, {ch_str}){snip_txt}"
+            )
+            t_lines.append(
+                f"  • [{lvl_lbl}] 「{r['name']}」({r['lobe_id']}) · 综合 {r.get('score', 0):.2f} "
+                f"({ch_str})" + (f" · 线索 {len(snips)} 条" if snips else "")
+            )
+        return "\n".join(p_lines), "\n".join(t_lines) + "\n"
 
     def _build_routing_prompt(
         self,
@@ -1776,6 +2312,7 @@ class CoreRouterManager:
         project_name: str = "",
         history_digest: str = "",
         scan_context: str = "",
+        capsule_context: str = "",
     ) -> str:
         if catalog:
             lines = [
@@ -1821,9 +2358,14 @@ class CoreRouterManager:
             "   - 纯事实陈述/书签/技术文章/账目/备忘/明确要求存入（无提问或聊天诉求）→ `add_memory`；\n"
             "   - 明确查询/搜索已有特定记忆分类或历史记录（如「帮我查询推荐引擎怎么做召回」「谁欠我们家钱」「这记忆是否已经有了…」「有没有存过…」）→ `query`（若用户未指定具体分类，把目录中所有可能存有该内容的分类都填入 `target_lobe_ids`，最多 4 个；**绝不能**把询问记忆是否存在的查询当成新增存储！）；\n"
             "   - 开放式提问/对话聊天/咨询建议/讨论（如「我喜欢做创造性的东西，你觉得AI时代哪些东西需要创造力」「大模型如何提速」）→ `chat`；\n"
-            "   - 创建分类 → `create_lobe`；修改记忆内容 → `update_memory`；删除记忆 → `delete_memory`；**修改记忆归属分类 / 跨分类移动 / 重新归类**（仅当用户**明确要求移动/更换分类/重新归类**时，如「归类不对，改到 XX 分类」「把刚才那条移到 XX」「把下面内容移动到专门的 XX 中，原分类名 #编号 …」「把这条存到新的位置」「你倒是修改啊」且前文正在讨论归类错误）→ `move_memory`（原分类填 `source_lobe_id`，目标分类填 `target_lobe_ids`，无合适目标分类时 `target_lobe_ids: []` 并填 `new_lobe_name` 与 `new_lobe_description`，原记忆编号填 `target_engram_id`）。**特别注意**：\n"
-            "     (a) 若用户粘贴了记忆卡片头（如 `某已有分类名 #编号 · 🕒 ...`）并明确要求移动/换分类/存到新位置，卡片头里的分类名是**原分类**（填 `source_lobe_id`），编号是 `target_engram_id`，**绝不能**把原分类填进 `target_lobe_ids` 进行重复存储；\n"
-            "     (b) **严禁误触发 `move_memory`**：若用户只是在反馈某分类里有重复记忆（如「有重复的」「在 XX 原来有重复的」），并未要求把记忆移回去，应选 `query` 或 `chat`（并把提及的分类及前文刚涉及的相关分类填入 `target_lobe_ids` 以便查阅回答），或在用户明确要求删掉某条重复记忆时选 `delete_memory`，**绝不能**输出 `move_memory` 把刚移走的记忆又移回原分类！\n"
+            "   - 创建记忆路由/分类 → `create_lobe`；\n"
+            "   - **编辑记忆路由/分类（重命名 / 修改简介）**：当用户明确要求**给某个记忆路由/分类重命名**或**修改/更新/补充/重写某个记忆路由/分类的简介描述**时（如「把 XX 路由改名为 YY」「修改 XX 分类的简介为…」「帮我根据内容更新一下 XX 的简介」；注意区别于修改分类内某条具体记忆正文的 `update_memory`）→ `edit_lobe`（待编辑分类填 `target_lobe_ids`，新名称填 `new_lobe_name`，新简介填 `new_lobe_description`，未要求改动的字段留空 `\"\"`）；\n"
+            "   - **删除整个记忆路由/分类**：当用户明确要求**删除整个记忆路由/记忆分类本身**（如「删除 XX 这个记忆路由」「把 XX 分类整个删掉」；注意区别于仅删除分类内某条/某几条记录的 `delete_memory`）→ `delete_lobe`（待删除分类填 `target_lobe_ids`，系统将在下一阶段核对确认后彻底删除该路由及其 KV Cache）；\n"
+            "   - **合并记忆路由/分类**：当用户明确要求**将某个（或多个）记忆路由/分类整体合并到另一个记忆路由**时（如「把路由 A 合并到路由 B」「把这两个记忆路由合并 A B」「将 A、B 合并到 C」「把旧路由并入新路由并删掉旧路由」）→ `merge_lobes`（被合入并随后删除的源路由填 `source_lobe_id`，保留的目标路由填 `target_lobe_ids`；系统将直接把源路由全部数据与 KV Cache 零遗漏迁移合并到目标路由 KV Cache 上，并删除旧路由及其 KV Cache）；\n"
+            "   - 修改分类内单条记忆内容 → `update_memory`；删除/清理分类内单条或多条记忆（包括「帮我清理一下旧的历史任务记忆」「删掉过期的待办」「清除重复记录」「删除某条记忆」等，保留分类本身）→ `delete_memory`（**重要**：若用户未在原文中明确写出具体编号 `#N`，`target_engram_id` 必须填 `null`，并在 `target_memory_query` 写明要删除/清理的条件，切勿仅凭胶囊线索盲猜单个编号，系统将在下一阶段加载该分类全部记忆与时间戳精准核对后再删！）；\n"
+            "   - **跨分类移动单条/部分记忆**：仅当用户明确要求移动/重新归类**单条或部分**记忆条目（如「归类不对，改到 XX 分类」「把刚才那条移到 XX」「把下面内容移动到专门的 XX 中，原分类名 #编号 …」「把这条存到新的位置」「你倒是修改啊」且前文正在讨论某条记忆归类错误）→ `move_memory`（原分类填 `source_lobe_id`，目标分类填 `target_lobe_ids`，无合适目标分类时 `target_lobe_ids: []` 并填 `new_lobe_name` 与 `new_lobe_description`，原记忆编号填 `target_engram_id`）。**特别注意**：\n"
+            "     (a) 若用户粘贴了记忆卡片头（如 `某已有分类名 #编号 · 🕒 ...`）并明确要求移动/换分类/存到新位置，卡片头里的分类名是**原分类**（填 `source_lobe_id`），编号是 `target_engram_id`，**绝不能**把原分类填进 `target_lobe_ids` 进行重复存储；若用户并列给出两个路由要求合并（如「把这两个路由合并\\nA\\nB」），应选 `merge_lobes`，默认第一个路由 A 填 `source_lobe_id`、第二个路由 B 填 `target_lobe_ids`；\n"
+            "     (b) **严禁误触发破坏性路由动作**：若用户只是在反馈某分类里有重复记忆（如「有重复的」「在 XX 原来有重复的」）或探讨命名/结构问题而未明确要求移动、合并、编辑或删除，应选 `query` 或 `chat`（把相关分类填入 `target_lobe_ids` 以便查阅回答），**绝不能**擅自输出 `move_memory` / `merge_lobes` / `delete_lobe` / `edit_lobe`！\n"
             "2. `chat` 双轨机制（同时检索记忆 + 发现有价值信息顺手存储）：\n"
             "   - 同步检索：把所有与本轮问题（以及【前文对话】中正在讨论的记忆分类）相关的分类精确 `lobe_id` **全部**填入 `target_lobe_ids`（相关的有几个就填几个，最多 4 个；确实无相关分类才填 `[]`，严禁填无关分类）；\n"
             "   - 顺手记忆：若用户话语中透露了值得长期记住的个人偏好/背景/习惯/设备/计划/待办/家人及亲友健康或用药情况/具体需求与候选方案等事实，则设 `store_memory: true`，在 `memory_content` 中**完整提取所有需记住的事实、待办计划、对象与具体要求/候选细节（仅剔除纯提问句，严禁截断只留半句话）**，并将归属分类填入 `store_lobe_id`（优先匹配合适已有分类，无合适分类则留空 `\"\"` 并填 `new_lobe_name` 与 `new_lobe_description`）。纯提问/闲聊无个人信息，或用户只是粘贴外部文章/新闻/观点请你分析、翻译、解读、总结（未要求保存/收藏）时，必须 `store_memory: false`。\n"
@@ -1851,15 +2393,27 @@ class CoreRouterManager:
             '- 例5（chat 第二轮补全/更正前文事实 → 顺手记忆合并后的完整事实）：{"reason":"前文用户说父亲腿上有问题，本轮澄清只是轻微过敏或湿疹，属于对已有记忆的补全与更正，需对话回答并把合并后的事实交给下一步就地更新","action":"chat","target_lobe_ids":["v9lobe_48ce39ce"],"missing_category_name":"","store_memory":true,"store_lobe_id":"v9lobe_48ce39ce","new_lobe_name":"","new_lobe_description":"","memory_content":"父亲腿上的问题并不严重，是轻微的过敏或湿疹，需要买药膏（曾考虑三九等药膏）","target_memory_query":"","target_engram_id":null,"query_text":""}\n'
             '- 例6（chat/query 多分类联合检索）：{"reason":"问题同时涉及订单服务与支付服务两个项目，两个分类都相关，需全部挂载","action":"query","target_lobe_ids":["v9lobe_order","v9lobe_pay"],"source_lobe_id":"","missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"","new_lobe_description":"","memory_content":"","target_memory_query":"","target_engram_id":null,"query_text":"订单服务和支付服务如何联动完成状态流转"}\n'
             '- 例7（move_memory 跨分类重新归类至已有分类）：{"reason":"用户指出前文自动存入个人与生活综合备忘的#4归类有误，要求改存到本地模型评测笔记","action":"move_memory","source_lobe_id":"v9lobe_48ce39ce","target_lobe_ids":["v9lobe_547f9b8a"],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"","new_lobe_description":"","memory_content":"","target_memory_query":"","target_engram_id":4,"query_text":""}\n'
-            '- 例8（move_memory 粘贴卡片移动到新建分类）：{"reason":"用户粘贴了日常杂项备忘 #6 的出行清单并要求移动到专门的旅行攻略分类，目录中尚无旅行分类，应从原分类移出并新建分类","action":"move_memory","source_lobe_id":"v9lobe_misc","target_lobe_ids":[],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"旅行攻略与清单","new_lobe_description":"专门整理出行计划、景点路线、酒店机票与行李清单，不存放日常杂项备忘。","memory_content":"","target_memory_query":"","target_engram_id":6,"query_text":""}\n\n'
+            '- 例8（move_memory 粘贴卡片移动到新建分类）：{"reason":"用户粘贴了日常杂项备忘 #6 的出行清单并要求移动到专门的旅行攻略分类，目录中尚无旅行分类，应从原分类移出并新建分类","action":"move_memory","source_lobe_id":"v9lobe_misc","target_lobe_ids":[],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"旅行攻略与清单","new_lobe_description":"专门整理出行计划、景点路线、酒店机票与行李清单，不存放日常杂项备忘。","memory_content":"","target_memory_query":"","target_engram_id":6,"query_text":""}\n'
+            '- 例9（merge_lobes 合并两个记忆路由：直接迁移数据与 KV Cache 并删除旧路由）：{"reason":"用户明确要求将 neuroqwen-memory 路由合并到 neuroqwen_v9 路由，应全量迁移数据与 KV Cache 至目标路由后删除旧路由","action":"merge_lobes","source_lobe_id":"v9lobe_5642efe0","target_lobe_ids":["v9lobe_60b4c23f"],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"","new_lobe_description":"","memory_content":"","target_memory_query":"","target_engram_id":null,"query_text":""}\n'
+            '- 例10（edit_lobe 重命名或修改记忆路由简介）：{"reason":"用户明确要求将临时笔记路由重命名为架构设计笔记并更新简介","action":"edit_lobe","source_lobe_id":"","target_lobe_ids":["v9lobe_note01"],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"架构设计笔记","new_lobe_description":"专门沉淀系统模块划分、核心调用链路与接口约定。","memory_content":"","target_memory_query":"","target_engram_id":null,"query_text":""}\n'
+            '- 例11（delete_lobe 删除整个记忆路由及其 KV Cache）：{"reason":"用户明确要求删除废弃的临时草稿记忆路由","action":"delete_lobe","source_lobe_id":"","target_lobe_ids":["v9lobe_draft01"],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"","new_lobe_description":"","memory_content":"","target_memory_query":"","target_engram_id":null,"query_text":""}\n\n'
             "【当前全局记忆分类目录】\n"
             f"{cat_block}\n\n"
-            "【可选 action】`chat` | `query` | `create_lobe` | `add_memory` | `update_memory` | `delete_memory` | `move_memory`\n"
+            "【可选 action】`chat` | `query` | `create_lobe` | `edit_lobe` | `delete_lobe` | `merge_lobes` | `add_memory` | `update_memory` | `delete_memory` | `move_memory`\n"
             "【输出 JSON（先写 reason 再决定 action 与分类）】\n"
             '{"reason":"","action":"chat","source_lobe_id":"","target_lobe_ids":[],"missing_category_name":"","store_memory":false,"store_lobe_id":"","new_lobe_name":"","new_lobe_description":"","memory_content":"","target_memory_query":"","target_engram_id":null,"query_text":""}\n\n'
             f"{hist_block}"
             f"{scan_block}"
-            f"【用户请求】\n{req_excerpt}"
+            + (
+                "【各分类恒定压缩记忆胶囊神经感知结果（直接感知各分类内部压缩神经状态，重要参考）】\n"
+                f"{capsule_context.strip()}\n"
+                "说明：上述共振分由所有全局分类的固定大小压缩记忆胶囊与当前问题做一次原生前向共振得出，突破仅靠分类名称/简介判断的局限。"
+                "若某分类名称看似不完全对应，但出现「强共振」且命中记忆线索与本轮问题直接相关，读取类动作（`query`/`chat`）应将其 `lobe_id` 纳入 `target_lobe_ids`；"
+                "若全部处于静息态且属于普通闲聊，无需强行挂载。写入/修改/删除/移动动作仍须严格遵守上述动作与分类铁律；特别是 `delete_memory` 且用户未写具体 `#编号` 时，请将 `target_engram_id` 留空 `null` 交由下一阶段完整核对。\n\n"
+                if capsule_context.strip()
+                else ""
+            )
+            + f"【用户请求】\n{req_excerpt}"
         )
 
     def _resolve_valid_lobe_ids(
@@ -1896,7 +2450,7 @@ class CoreRouterManager:
     ) -> RouteDecision:
         """Normalize & strictly verify LLM or heuristic routing decisions against the live catalog."""
         heuristic_action = _infer_action_heuristic(user_text, forced_action=forced_action)
-        valid_actions = ("chat", "query", "create_lobe", "add_memory", "update_memory", "delete_memory", "move_memory")
+        valid_actions = ROUTER_ACTIONS
         # A caller-declared project scope (`_apply_project_scope`) owns the category list alone.
         dec_project_pinned = bool(normalize_project_name(project_name))
         is_fact = _looks_like_declarative_fact(user_text)
@@ -1927,7 +2481,13 @@ class CoreRouterManager:
                     user_text,
                 )
             )
-            if forced_action is None and is_fact and (act == "query" or (act == "chat" and has_explicit_store_cmd)):
+            if (
+                forced_action is None
+                and is_fact
+                and not explicit_query
+                and not _is_non_store_memory_command(user_text)
+                and (act == "query" or (act == "chat" and has_explicit_store_cmd))
+            ):
                 act = "add_memory"
 
             reason = str(parsed.get("reason") or "").strip()
@@ -1991,7 +2551,9 @@ class CoreRouterManager:
 
             # Guardrail 2: Only fall back to lexical catalog matching when the LLM did NOT
             # intentionally declare a new category (`new_lobe_name`) or a missing category (`missing_category_name`).
-            if not lids and act not in ("create_lobe", "move_memory"):
+            # Route-level mutations (`move_memory`, `merge_lobes`, `delete_lobe`, `edit_lobe`) are 100%
+            # AI-driven and NEVER fill target lobes via lexical fallback.
+            if not lids and act not in ("create_lobe", "move_memory", "merge_lobes", "delete_lobe", "edit_lobe"):
                 if act == "add_memory" and llm_new_name:
                     # Respect LLM's decision to create a new lobe unless an exact same-name lobe already exists.
                     exact_existing = by_name_low.get(llm_new_name.lower())
@@ -2010,15 +2572,18 @@ class CoreRouterManager:
             eid: Optional[int] = None
             if raw_eid is not None and str(raw_eid).strip().lstrip("#").isdigit():
                 eid = int(str(raw_eid).strip().lstrip("#"))
-            if eid is None and act != "move_memory":
+            if eid is None and act not in ("move_memory", "merge_lobes", "delete_lobe", "edit_lobe"):
                 m_id = re.search(r"#(\d+)\b|(?:id|编号|记忆)\s*[:=#]?\s*(\d+)\b", user_text, re.IGNORECASE)
                 if m_id:
                     eid = int(m_id.group(1) or m_id.group(2))
 
-            # Migrations (`move_memory`) are 100% AI-driven: never promote another action into
-            # `move_memory` via hardcoded keywords, and never guess source/destination lobes with
-            # regexes. Only enforce structural validity (distinct existing IDs) on the AI's fields.
+            # Route mutations (`move_memory`, `merge_lobes`, `delete_lobe`, `edit_lobe`) are 100%
+            # AI-driven: never promote another action via hardcoded keywords, and never guess
+            # source/destination lobes with regexes. Only enforce structural validity on AI fields.
             if act == "move_memory":
+                if not source_lobe_id and len(lids) >= 2:
+                    source_lobe_id = lids[0]
+                    lids = lids[1:]
                 if source_lobe_id:
                     lids = [lid for lid in lids if lid != source_lobe_id]
                     src_name_low = str(by_id[source_lobe_id]["name"]).strip().lower() if source_lobe_id in by_id else ""
@@ -2029,6 +2594,12 @@ class CoreRouterManager:
                     if exact_existing and exact_existing != source_lobe_id:
                         lids = [exact_existing]
                         llm_new_name = ""
+            elif act == "merge_lobes":
+                if not source_lobe_id and len(lids) >= 2:
+                    source_lobe_id = lids[0]
+                    lids = lids[1:]
+                if source_lobe_id:
+                    lids = [lid for lid in lids if lid != source_lobe_id]
             elif act in ("update_memory", "delete_memory") and recent_stored:
                 if not lids and recent_stored.get("lobe_id") and (
                     _is_short_action_nudge(user_text)
@@ -2070,6 +2641,27 @@ class CoreRouterManager:
                 act = "chat"
                 note = "未指向任何已有记忆分类，也未指明缺失的分类，已按对话处理（如需删除/修改请点名分类）"
                 reason = f"{reason}（{note}）" if reason else note
+            elif (
+                forced_action is None
+                and act in ("delete_lobe", "edit_lobe")
+                and not lids
+                and not missing
+                and not history_digest
+            ):
+                act = "chat"
+                note = "未指向任何已有记忆路由，也未指明缺失路由，已按对话处理（如需编辑/删除路由请明确指明路由名称）"
+                reason = f"{reason}（{note}）" if reason else note
+            elif (
+                forced_action is None
+                and act == "merge_lobes"
+                and not source_lobe_id
+                and not lids
+                and not missing
+                and not history_digest
+            ):
+                act = "chat"
+                note = "未指向任何待合并的记忆路由，已按对话处理（如需合并请明确指明源路由与目标路由）"
+                reason = f"{reason}（{note}）" if reason else note
 
             new_desc = str(parsed.get("new_lobe_description") or "").strip()
             mem_content = str(parsed.get("memory_content") or "").strip()
@@ -2080,10 +2672,13 @@ class CoreRouterManager:
                 missing = ""
                 store_memory = llm_store_memory
                 extracted_full = _extract_storable_fact_from_chat(user_text)
-                # Guardrail: pure analysis/translation requests on a pasted external article, OR
-                # explicit memory lookup/existence queries ('这记忆是否已经有了…'), must NOT auto-memorize!
+                # Guardrail: pure analysis/translation requests on a pasted external article,
+                # explicit memory lookup/existence queries ('这记忆是否已经有了…'), OR
+                # memory-management/cleanup commands ('帮我清理一下旧的历史任务记忆') must NOT auto-memorize!
                 if not has_explicit_store_cmd and (
-                    explicit_query or _looks_like_external_article_analysis(user_text)
+                    explicit_query
+                    or _is_non_store_memory_command(user_text)
+                    or _looks_like_external_article_analysis(user_text)
                 ):
                     store_memory = False
                     mem_content = ""
@@ -2179,6 +2774,9 @@ class CoreRouterManager:
                     mem_content = user_text.strip()
                 elif act == "move_memory":
                     missing = ""
+                elif act == "merge_lobes":
+                    if source_lobe_id and lids:
+                        missing = ""
 
             # Read-only retrieval loads 1..N categories: when the router already found at least one
             # relevant category, add any other category whose wording clearly matches the request too
@@ -2748,6 +3346,8 @@ class CoreRouterManager:
 
         scan_info: Optional[Dict[str, Any]] = None
         scan_context = ""
+        capsule_probe: Optional[Dict[str, Any]] = None
+        capsule_context = ""
         if eff_mode == "scan" and catalog and not normalize_project_name(project_name):
             scan_info = yield from self._scan_catalog_in_batches(
                 engine,
@@ -2790,12 +3390,43 @@ class CoreRouterManager:
                     "thinking_delta": "ℹ️ 当前暂无全局记忆分类，跳过逐类探测，直接进入意图判定。\n",
                     "phase": "scanning",
                 }
+            if (
+                eff_mode == "kv"
+                and catalog
+                and not normalize_project_name(project_name)
+                and hasattr(engine, "probe_router_capsules")
+            ):
+                yield {
+                    "router_stage": "probing",
+                    "step": 1,
+                    "global_count": len(catalog),
+                    "routing_mode": eff_mode,
+                    "message": f"🧬 正在通过 {len(catalog)} 个全局分类的恒定压缩记忆胶囊感知内容共振…",
+                }
+                try:
+                    capsule_probe = engine.probe_router_capsules(
+                        user_text,
+                        [str(c["lobe_id"]) for c in catalog],
+                        history=history,
+                    )
+                    capsule_context, cap_trace = self._format_capsule_probe_context(capsule_probe)
+                    if cap_trace:
+                        yield {"thinking_delta": cap_trace, "phase": "routing"}
+                except Exception:
+                    capsule_probe = None
+                    capsule_context = ""
             yield {
                 "router_stage": "routing",
                 "step": 2,
                 "global_count": len(catalog),
                 "routing_mode": eff_mode,
-                "message": f"🧠 核心路由记忆已就绪（{len(catalog)} 个全局分类），正在实时分析语义与匹配目标分类…",
+                "capsule_probed": bool(capsule_probe and capsule_probe.get("ok")),
+                "capsule_total_mb": float((capsule_probe or {}).get("total_capsule_mb") or 0.0),
+                "message": (
+                    f"🧠 核心路由记忆与恒定感知胶囊已就绪（{len(catalog)} 个全局分类），正在综合判定意图与目标分类…"
+                    if (capsule_probe and capsule_probe.get("ok"))
+                    else f"🧠 核心路由记忆已就绪（{len(catalog)} 个全局分类），正在实时分析语义与匹配目标分类…"
+                ),
             }
 
         raw_out = ""
@@ -2818,6 +3449,7 @@ class CoreRouterManager:
                 project_name=normalize_project_name(project_name),
                 history_digest=history_digest,
                 scan_context=scan_context,
+                capsule_context=capsule_context,
             )
             try:
                 for evt in engine.stream_chat_v9(
@@ -2879,6 +3511,22 @@ class CoreRouterManager:
             "router_output_chars": len(raw_out),
             "history_turns": len([x for x in (history or []) if isinstance(x, dict)]),
         }
+        if capsule_probe is not None and capsule_probe.get("ok"):
+            dec.timings_ms.update(
+                {
+                    "capsule_probe_ms": float(capsule_probe.get("elapsed_ms") or 0.0),
+                    "capsule_probed_count": int(capsule_probe.get("probed_count") or 0),
+                    "capsule_total_mb": float(capsule_probe.get("total_capsule_mb") or 0.0),
+                    "capsule_gdn_mode": str(capsule_probe.get("gdn_mode") or self.router_capsule_gdn_mode),
+                    "capsule_has_gdn": bool(capsule_probe.get("has_gdn_signal")),
+                    "capsule_resting": bool(capsule_probe.get("resting", True)),
+                    "capsule_top_lobe_ids": [
+                        str(r["lobe_id"])
+                        for r in (capsule_probe.get("rankings") or [])
+                        if r.get("level") in ("strong", "weak")
+                    ][:4],
+                }
+            )
         if scan_info is not None:
             dec.timings_ms.update(
                 {
@@ -2944,10 +3592,10 @@ class CoreRouterManager:
         pid = find_project_lobe_id(engine, proj)
         note = f"调用方声明归属项目「{proj}」，已限定为该项目专属记忆分类"
         dec.reason = f"{dec.reason}（{note}）" if dec.reason else note
-        if dec.action in ("query", "update_memory", "delete_memory"):
+        if dec.action in ("query", "update_memory", "delete_memory", "edit_lobe", "delete_lobe"):
             dec.target_lobe_ids = [pid] if pid else []
             dec.missing_category_name = "" if pid else f"{proj}（项目记忆）"
-        elif dec.action == "move_memory":
+        elif dec.action in ("move_memory", "merge_lobes"):
             dec.source_lobe_id = pid or ""
             dec.target_lobe_ids = [pid] if pid else []
             dec.missing_category_name = "" if pid else f"{proj}（项目记忆）"
@@ -3613,6 +4261,62 @@ class CoreRouterManager:
         result["ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
         return result
 
+    @staticmethod
+    def _list_all_lobe_engrams(engine: Any, lobe_id: str) -> List[Dict[str, Any]]:
+        """
+        Return every engram in `lobe_id` without losing rows past `list_lobe_engrams`'s
+        1000-row SQLite cap when an entire category is migrated or merged.
+        """
+        if not lobe_id or lobe_id not in engine.lobes:
+            return []
+        rows = list(engine.list_lobe_engrams(lobe_id, limit=10000))
+        seen = {int(r["engram_id"]) for r in rows}
+        doc_ts = getattr(engine, "doc_timestamps", None)
+        if isinstance(doc_ts, dict) and hasattr(engine, "get_engram"):
+            lobe_ts = doc_ts.get(lobe_id) or {}
+            if len(lobe_ts) > len(seen):
+                for raw_eid in sorted((int(k) for k in lobe_ts.keys()), reverse=True):
+                    if raw_eid not in seen:
+                        extra = engine.get_engram(lobe_id, raw_eid)
+                        if extra is not None:
+                            seen.add(raw_eid)
+                            rows.append(extra)
+        return rows
+
+    def _cleanup_merged_empty_source_lobe(
+        self, engine: Any, source_lid: str, dest_lid: str
+    ) -> bool:
+        """
+        Remove `source_lid` ONLY after a category merge has migrated all its memories into
+        `dest_lid` and verified zero memories remain in `source_lid`. Never touches router lobes.
+        """
+        if (
+            not source_lid
+            or not dest_lid
+            or source_lid == dest_lid
+            or source_lid not in engine.lobes
+            or dest_lid not in engine.lobes
+        ):
+            return False
+        src_info = engine.lobes[source_lid]
+        if getattr(src_info, "lobe_type", "normal") == "router":
+            return False
+        if not hasattr(engine, "delete_lobe"):
+            return False
+        if engine.list_lobe_engrams(source_lid, limit=1):
+            return False
+        src_proj = lobe_project_name(src_info)
+        dst_proj = lobe_project_name(engine.lobes[dest_lid])
+        del_res = engine.delete_lobe(source_lid)
+        if not isinstance(del_res, dict) or not del_res.get("ok"):
+            return False
+        if src_proj and not dst_proj:
+            try:
+                self._bind_project(engine, dest_lid, src_proj)
+            except Exception:
+                pass
+        return True
+
     def _plan_move_with_ai(
         self,
         engine: Any,
@@ -3626,8 +4330,8 @@ class CoreRouterManager:
         """
         Stage-2 AI Move Planner: hands the full user message, recent dialog, live global catalog,
         and real candidate engrams to the loaded AI model so 100% of migration decisions
-        (confirm vs cancel, exact source lobe & engram IDs, existing vs new destination category)
-        are made by the AI with zero hardcoded keyword matching.
+        (confirm vs cancel, exact source lobe & engram IDs or full-category merge, existing vs new
+        destination category) are made by the AI with zero hardcoded keyword matching.
         """
         t0 = time.perf_counter()
         catalog = self.get_global_catalog(engine)
@@ -3649,19 +4353,32 @@ class CoreRouterManager:
             and not engine._is_lobe_compatible_with_path(info, engine.current_model_path)
         ]
 
-        # Gather real engrams from candidate source lobe(s) so the AI sees actual DB entries.
+        # Gather real engrams from candidate source/target lobe(s) so the AI sees actual DB entries.
+        # Prioritize Stage-1 selected categories and categories mentioned in the turn or recent dialog
+        # so multi-category merges are never pushed past the 6-category window in large catalogs.
         candidates: List[Tuple[str, str, Sequence[Dict[str, Any]]]] = []
+        all_engram_ids_by_lobe: Dict[str, List[int]] = {}
         picked_lids: List[str] = []
-        if dec.source_lobe_id and dec.source_lobe_id in by_id:
-            picked_lids.append(dec.source_lobe_id)
+        priority_lids: Set[str] = set()
+        for raw_lid in (
+            [dec.source_lobe_id]
+            + list(dec.target_lobe_ids)
+            + _match_catalog_lobes(user_text, catalog)
+            + (_match_catalog_lobes(history_digest, catalog) if history_digest else [])
+        ):
+            if raw_lid and raw_lid in by_id and raw_lid not in picked_lids:
+                picked_lids.append(raw_lid)
+                priority_lids.add(raw_lid)
         for item in catalog:
             lid = str(item["lobe_id"])
-            if lid not in picked_lids and len(picked_lids) < 6:
+            if lid not in picked_lids and len(picked_lids) < max(6, min(8, len(priority_lids))):
                 picked_lids.append(lid)
         for idx, lid in enumerate(picked_lids):
-            lim = 40 if (idx == 0 and lid == dec.source_lobe_id) else 15
-            rows = engine.list_lobe_engrams(lid, limit=lim)
-            if rows:
+            full_rows = self._list_all_lobe_engrams(engine, lid)
+            all_engram_ids_by_lobe[lid] = sorted(int(r["engram_id"]) for r in full_rows)
+            lim = 40 if (idx == 0 or lid in priority_lids) else 15
+            rows = full_rows[:lim]
+            if rows or lid in priority_lids:
                 candidates.append((lid, str(by_id[lid]["name"]), rows))
 
         stage1_hint = {
@@ -3691,13 +4408,17 @@ class CoreRouterManager:
                 current_model_name=cur_model_name,
                 candidate_engrams_by_lobe=candidates,
                 stage1_hint=stage1_hint,
+                all_engram_ids_by_lobe=all_engram_ids_by_lobe,
             )
             m_think, m_budget = _stage_thinking_policy(thinking_level)
+            if m_think != "off" and m_budget is not None:
+                # Prevent `<think>` from truncating mid-rule before inspecting candidate engram IDs.
+                m_budget = max(m_budget, 512)
             try:
                 raw = yield from self._llm_collect(
                     engine,
                     prompt,
-                    max_tokens=512,
+                    max_tokens=768,
                     thinking_level=m_think,
                     thinking_budget=m_budget,
                     thinking_parts=thinking_parts,
@@ -3715,6 +4436,8 @@ class CoreRouterManager:
                 "reason": "move_plan_unparseable",
                 "source_lobe_id": "",
                 "source_engram_ids": [],
+                "move_all_from_source": False,
+                "delete_source_lobe": False,
                 "dest_lobe_id": "",
                 "new_lobe_name": "",
                 "new_lobe_description": "",
@@ -3722,13 +4445,14 @@ class CoreRouterManager:
                 "ms": plan_ms,
             }
 
-        raw_confirm = parsed.get("confirm_move")
-        if isinstance(raw_confirm, bool):
-            confirm = raw_confirm
-        elif isinstance(raw_confirm, str):
-            confirm = raw_confirm.strip().lower() in ("true", "1", "yes")
-        else:
-            confirm = bool(raw_confirm)
+        def _parse_plan_bool(val: Any) -> bool:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.strip().lower() in ("true", "1", "yes")
+            return bool(val)
+
+        confirm = _parse_plan_bool(parsed.get("confirm_move"))
 
         ai_reason = str(parsed.get("reason") or "").strip()
         cancel_reply = str(parsed.get("cancel_reply") or "").strip()
@@ -3738,6 +4462,8 @@ class CoreRouterManager:
                 "reason": ai_reason or "move_cancelled_by_ai",
                 "source_lobe_id": "",
                 "source_engram_ids": [],
+                "move_all_from_source": False,
+                "delete_source_lobe": False,
                 "dest_lobe_id": "",
                 "new_lobe_name": "",
                 "new_lobe_description": "",
@@ -3767,6 +4493,17 @@ class CoreRouterManager:
                 dest_lid = exact_existing
                 new_name = ""
 
+        raw_move_all = (
+            parsed.get("move_all_from_source")
+            if parsed.get("move_all_from_source") is not None
+            else (
+                parsed.get("move_all")
+                if parsed.get("move_all") is not None
+                else parsed.get("merge_categories")
+            )
+        )
+        move_all = _parse_plan_bool(raw_move_all)
+
         raw_ids = parsed.get("source_engram_ids")
         if raw_ids is None and parsed.get("source_engram_id") is not None:
             raw_ids = [parsed.get("source_engram_id")]
@@ -3775,21 +4512,597 @@ class CoreRouterManager:
         eids: List[int] = []
         if isinstance(raw_ids, list):
             for x in raw_ids:
-                s = str(x or "").strip().lstrip("#")
-                if s.isdigit():
+                if x is None or isinstance(x, bool):
+                    continue
+                s = str(x).strip().lstrip("#")
+                if s.lower() in ("*", "all", "全部"):
+                    move_all = True
+                elif s.isdigit():
                     val = int(s)
                     if val not in eids:
                         eids.append(val)
+
+        raw_del_lobe = (
+            parsed.get("delete_source_lobe")
+            if parsed.get("delete_source_lobe") is not None
+            else (
+                parsed.get("remove_source_lobe")
+                if parsed.get("remove_source_lobe") is not None
+                else parsed.get("merge_categories")
+            )
+        )
+        delete_source_lobe = bool(move_all and _parse_plan_bool(raw_del_lobe))
 
         return {
             "confirm_move": True,
             "reason": ai_reason,
             "source_lobe_id": source_lid,
             "source_engram_ids": eids,
+            "move_all_from_source": move_all,
+            "delete_source_lobe": delete_source_lobe,
             "dest_lobe_id": dest_lid,
             "new_lobe_name": new_name,
             "new_lobe_description": new_desc,
             "cancel_reply": cancel_reply,
+            "ms": plan_ms,
+        }
+
+    def _plan_delete_with_ai(
+        self,
+        engine: Any,
+        *,
+        user_text: str,
+        target_lid: str,
+        dec: RouteDecision,
+        all_rows: Sequence[Dict[str, Any]],
+        history_digest: str,
+        thinking_level: Optional[str],
+        thinking_parts: List[str],
+    ) -> Generator[Dict[str, Any], None, Dict[str, Any]]:
+        """
+        Stage-2 AI Delete Planner: inspects ALL actual engrams & timestamps in `target_lid`
+        before executing any semantic / cleanup deletion (where the user did not type an
+        explicit `#N`). Supports single deletion, batch cleanup, or safe cancellation with a
+        clear candidate list when ambiguous.
+        """
+        t0 = time.perf_counter()
+        info = engine.lobes[target_lid]
+        now_ts = time.time()
+        ordered_rows = sorted(
+            all_rows,
+            key=lambda r: (float(r.get("created_at") or 0.0), int(r["engram_id"])),
+        )
+        valid_ids = {int(r["engram_id"]) for r in ordered_rows}
+        shown_rows = ordered_rows[:60]
+
+        def _candidate_overview(limit: int = 8) -> str:
+            lines = []
+            for r in ordered_rows[:limit]:
+                eid = int(r["engram_id"])
+                c_ts = float(r.get("created_at") or 0.0)
+                c_str = _iso_ts(c_ts) if c_ts > 0 else "时间未知"
+                txt = strip_unconfirmed_tag(str(r.get("raw_text") or "")).strip().replace("\n", " / ")
+                if len(txt) > 90:
+                    txt = txt[:90] + "…"
+                lines.append(f"- `#{eid}`（{c_str}）：{txt}")
+            if len(ordered_rows) > limit:
+                lines.append(f"- … 等共 {len(ordered_rows)} 条记录")
+            return "\n".join(lines)
+
+        stage1_hint = {
+            "reason": dec.reason,
+            "target_lobe_id": target_lid,
+            "target_memory_query": dec.target_memory_query,
+            "stage1_engram_id": dec.target_engram_id,
+        }
+
+        header = "\n[阶段 2 · AI 核对分类全部记忆与时间戳并规划删除方案]\n"
+        thinking_parts.append(header)
+        yield {"thinking_delta": header}
+        yield {
+            "router_stage": "checking_existing",
+            "step": 3,
+            "message": f"🧠 正在核对「{info.name}」全部记忆与时间戳以确认待删除条目…",
+        }
+        prompt = _build_delete_plan_prompt(
+            user_text,
+            lobe_id=target_lid,
+            lobe_name=info.name,
+            lobe_desc=getattr(info, "description", "") or "",
+            rows=shown_rows,
+            total_count=len(ordered_rows),
+            now_ts=now_ts,
+            history_digest=history_digest,
+            stage1_hint=stage1_hint,
+        )
+        d_think, d_budget = _stage_thinking_policy(thinking_level)
+        if d_think != "off" and d_budget is not None:
+            d_budget = max(d_budget, 384)
+        parsed: Optional[Dict[str, Any]] = None
+        try:
+            raw = yield from self._llm_collect(
+                engine,
+                prompt,
+                max_tokens=512,
+                thinking_level=d_think,
+                thinking_budget=d_budget,
+                thinking_parts=thinking_parts,
+            )
+            parsed = _extract_json_object(raw)
+        except Exception as exc:
+            note = f"[AI 删除核对失败：{exc}]\n"
+            thinking_parts.append(note)
+            yield {"thinking_delta": note}
+
+        plan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if not isinstance(parsed, dict):
+            return {
+                "confirm_delete": False,
+                "reason": "delete_plan_unparseable",
+                "delete_engram_ids": [],
+                "cancel_reply": (
+                    f"AI 核对「{info.name}」待删除条目时未返回有效方案，为防误删本次未执行任何删除。\n\n"
+                    f"当前分类共有 {len(ordered_rows)} 条记忆：\n{_candidate_overview()}\n\n"
+                    "请直接指明要删除的具体编号（例如「删除 #0」）。"
+                ),
+                "ms": plan_ms,
+            }
+
+        raw_confirm = parsed.get("confirm_delete")
+        if isinstance(raw_confirm, bool):
+            confirm = raw_confirm
+        elif isinstance(raw_confirm, str):
+            confirm = raw_confirm.strip().lower() in ("true", "1", "yes")
+        else:
+            confirm = bool(raw_confirm)
+
+        ai_reason = str(parsed.get("reason") or "").strip()
+        cancel_reply = str(parsed.get("cancel_reply") or "").strip()
+
+        raw_ids = parsed.get("delete_engram_ids")
+        if raw_ids is None and parsed.get("delete_engram_id") is not None:
+            raw_ids = [parsed.get("delete_engram_id")]
+        elif isinstance(raw_ids, (int, str)):
+            raw_ids = [raw_ids]
+        del_ids: List[int] = []
+        if isinstance(raw_ids, list):
+            for x in raw_ids:
+                if x is None or isinstance(x, bool):
+                    continue
+                s = str(x).strip().lstrip("#")
+                if s.isdigit():
+                    v = int(s)
+                    if v in valid_ids and v not in del_ids:
+                        del_ids.append(v)
+
+        if not confirm or not del_ids:
+            default_cancel = (
+                f"核对「{info.name}」的全部记忆后，暂未执行删除"
+                + (f"（{ai_reason}）" if ai_reason else "")
+                + f"。\n\n当前分类现存 {len(ordered_rows)} 条记忆：\n{_candidate_overview()}\n\n"
+                "如需精准删除，请直接回复具体编号（例如「删除 #0」）。"
+            )
+            return {
+                "confirm_delete": False,
+                "reason": ai_reason or "delete_cancelled_by_ai",
+                "delete_engram_ids": [],
+                "cancel_reply": cancel_reply or default_cancel,
+                "ms": plan_ms,
+            }
+
+        return {
+            "confirm_delete": True,
+            "reason": ai_reason,
+            "delete_engram_ids": del_ids,
+            "cancel_reply": "",
+            "ms": plan_ms,
+        }
+
+    def _gather_route_plan_context(
+        self,
+        engine: Any,
+        *,
+        user_text: str,
+        dec: RouteDecision,
+        history_digest: str,
+    ) -> Tuple[
+        List[Dict[str, Any]],
+        Dict[str, Dict[str, Any]],
+        Dict[str, str],
+        str,
+        List[Dict[str, Any]],
+        List[Tuple[str, str, int, Sequence[Dict[str, Any]]]],
+    ]:
+        """Collect live global catalog, other-model lobes, and bounded memory previews for Stage-2 route planners."""
+        catalog = self.get_global_catalog(engine)
+        by_id = {str(c["lobe_id"]): c for c in catalog}
+        by_name_low = {str(c["name"]).strip().lower(): str(c["lobe_id"]) for c in catalog}
+        cur_model_name = (
+            getattr(engine, "current_model_name", "")
+            or getattr(engine, "current_model_id", "")
+            or "当前模型"
+        )
+        other_model_lobes = [
+            {
+                "lobe_id": lid,
+                "name": info.name,
+                "model_name": getattr(info, "model_name", "") or getattr(info, "model_id", "") or "其他模型",
+            }
+            for lid, info in engine.lobes.items()
+            if getattr(info, "lobe_type", "normal") == "global"
+            and not engine._is_lobe_compatible_with_path(info, engine.current_model_path)
+        ]
+        picked_lids: List[str] = []
+        priority_lids: Set[str] = set()
+        for raw_lid in (
+            [dec.source_lobe_id]
+            + list(dec.target_lobe_ids)
+            + _match_catalog_lobes(user_text, catalog)
+            + (_match_catalog_lobes(history_digest, catalog) if history_digest else [])
+        ):
+            if raw_lid and raw_lid in by_id and raw_lid not in picked_lids:
+                picked_lids.append(raw_lid)
+                priority_lids.add(raw_lid)
+        for item in catalog:
+            lid = str(item["lobe_id"])
+            if lid not in picked_lids and len(picked_lids) < max(6, min(10, len(priority_lids) + 2)):
+                picked_lids.append(lid)
+        candidates: List[Tuple[str, str, int, Sequence[Dict[str, Any]]]] = []
+        for lid in picked_lids:
+            full_rows = self._list_all_lobe_engrams(engine, lid)
+            lim = 12 if lid in priority_lids else 5
+            candidates.append((lid, str(by_id[lid]["name"]), len(full_rows), full_rows[:lim]))
+        return catalog, by_id, by_name_low, cur_model_name, other_model_lobes, candidates
+
+    @staticmethod
+    def _parse_plan_bool(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes")
+        return bool(val)
+
+    def _plan_edit_lobe_with_ai(
+        self,
+        engine: Any,
+        *,
+        user_text: str,
+        dec: RouteDecision,
+        history_digest: str,
+        thinking_level: Optional[str],
+        thinking_parts: List[str],
+    ) -> Generator[Dict[str, Any], None, Dict[str, Any]]:
+        """Stage-2 AI Route Edit Planner: verifies target route and decides exact new name / description."""
+        t0 = time.perf_counter()
+        catalog, by_id, by_name_low, cur_model_name, other_model_lobes, candidates = (
+            self._gather_route_plan_context(
+                engine, user_text=user_text, dec=dec, history_digest=history_digest
+            )
+        )
+        stage1_hint = {
+            "reason": dec.reason,
+            "target_lobe_id": dec.target_lobe_ids[0] if dec.target_lobe_ids else "",
+            "new_name": dec.new_lobe_name,
+            "new_description": dec.new_lobe_description,
+        }
+        parsed: Optional[Dict[str, Any]] = None
+        if hasattr(engine, "stream_chat_v9"):
+            header = "\n[阶段 2 · AI 复核并规划记忆路由编辑方案]\n"
+            thinking_parts.append(header)
+            yield {"thinking_delta": header}
+            yield {
+                "router_stage": "checking_existing",
+                "step": 3,
+                "message": "🧠 正在由 AI 核对记忆路由元信息并规划重命名/简介修改方案…",
+            }
+            prompt = _build_edit_lobe_plan_prompt(
+                user_text,
+                history_digest=history_digest,
+                catalog=catalog,
+                other_model_lobes=other_model_lobes,
+                current_model_name=cur_model_name,
+                candidate_engrams_by_lobe=candidates,
+                stage1_hint=stage1_hint,
+            )
+            e_think, e_budget = _stage_thinking_policy(thinking_level)
+            if e_think != "off" and e_budget is not None:
+                e_budget = max(e_budget, 384)
+            try:
+                raw = yield from self._llm_collect(
+                    engine,
+                    prompt,
+                    max_tokens=512,
+                    thinking_level=e_think,
+                    thinking_budget=e_budget,
+                    thinking_parts=thinking_parts,
+                )
+                parsed = _extract_json_object(raw)
+            except Exception as exc:
+                note = f"[AI 路由编辑规划失败：{exc}]\n"
+                thinking_parts.append(note)
+                yield {"thinking_delta": note}
+
+        plan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if not isinstance(parsed, dict):
+            return {
+                "confirm_edit": False,
+                "reason": "edit_lobe_plan_unparseable",
+                "target_lobe_id": "",
+                "new_name": "",
+                "new_description": "",
+                "cancel_reply": "AI 路由编辑规划未能生成有效结构化方案，为避免误改，本次未修改任何记忆路由。",
+                "ms": plan_ms,
+            }
+
+        confirm = self._parse_plan_bool(parsed.get("confirm_edit"))
+        ai_reason = str(parsed.get("reason") or "").strip()
+        cancel_reply = str(parsed.get("cancel_reply") or "").strip()
+        if not confirm:
+            return {
+                "confirm_edit": False,
+                "reason": ai_reason or "edit_cancelled_by_ai",
+                "target_lobe_id": "",
+                "new_name": "",
+                "new_description": "",
+                "cancel_reply": cancel_reply or "AI 判断当前不需要修改记忆路由元信息，未做任何更改。",
+                "ms": plan_ms,
+            }
+
+        raw_tid = str(parsed.get("target_lobe_id") or "").strip()
+        target_lid = raw_tid if raw_tid in by_id else by_name_low.get(raw_tid.lower(), "")
+        new_name = str(parsed.get("new_name") or "").strip()[:120]
+        new_desc = str(parsed.get("new_description") or "").strip()[:500]
+        if not target_lid:
+            return {
+                "confirm_edit": False,
+                "reason": ai_reason or "target_lobe_not_found",
+                "target_lobe_id": "",
+                "new_name": "",
+                "new_description": "",
+                "cancel_reply": cancel_reply or "未能定位到当前模型下待编辑的记忆路由，请明确指明路由名称或 ID。",
+                "ms": plan_ms,
+            }
+        return {
+            "confirm_edit": True,
+            "reason": ai_reason,
+            "target_lobe_id": target_lid,
+            "new_name": new_name,
+            "new_description": new_desc,
+            "cancel_reply": "",
+            "ms": plan_ms,
+        }
+
+    def _plan_delete_lobe_with_ai(
+        self,
+        engine: Any,
+        *,
+        user_text: str,
+        dec: RouteDecision,
+        history_digest: str,
+        thinking_level: Optional[str],
+        thinking_parts: List[str],
+    ) -> Generator[Dict[str, Any], None, Dict[str, Any]]:
+        """Stage-2 AI Route Deletion Planner: verifies target route(s) before irreversible route & KV deletion."""
+        t0 = time.perf_counter()
+        catalog, by_id, by_name_low, cur_model_name, other_model_lobes, candidates = (
+            self._gather_route_plan_context(
+                engine, user_text=user_text, dec=dec, history_digest=history_digest
+            )
+        )
+        stage1_hint = {
+            "reason": dec.reason,
+            "target_lobe_ids": list(dec.target_lobe_ids),
+            "missing_category_name": dec.missing_category_name,
+        }
+        parsed: Optional[Dict[str, Any]] = None
+        if hasattr(engine, "stream_chat_v9"):
+            header = "\n[阶段 2 · AI 核对记忆路由删除方案]\n"
+            thinking_parts.append(header)
+            yield {"thinking_delta": header}
+            yield {
+                "router_stage": "checking_existing",
+                "step": 3,
+                "message": "🧠 正在由 AI 核对待删除的记忆路由与内容以防误删…",
+            }
+            prompt = _build_delete_lobe_plan_prompt(
+                user_text,
+                history_digest=history_digest,
+                catalog=catalog,
+                other_model_lobes=other_model_lobes,
+                current_model_name=cur_model_name,
+                candidate_engrams_by_lobe=candidates,
+                stage1_hint=stage1_hint,
+            )
+            d_think, d_budget = _stage_thinking_policy(thinking_level)
+            if d_think != "off" and d_budget is not None:
+                d_budget = max(d_budget, 384)
+            try:
+                raw = yield from self._llm_collect(
+                    engine,
+                    prompt,
+                    max_tokens=512,
+                    thinking_level=d_think,
+                    thinking_budget=d_budget,
+                    thinking_parts=thinking_parts,
+                )
+                parsed = _extract_json_object(raw)
+            except Exception as exc:
+                note = f"[AI 路由删除核对失败：{exc}]\n"
+                thinking_parts.append(note)
+                yield {"thinking_delta": note}
+
+        plan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if not isinstance(parsed, dict):
+            return {
+                "confirm_delete_lobe": False,
+                "reason": "delete_lobe_plan_unparseable",
+                "target_lobe_ids": [],
+                "cancel_reply": "AI 路由删除核对未能生成有效结构化方案，为防误删本次未删除任何记忆路由。",
+                "ms": plan_ms,
+            }
+
+        confirm = self._parse_plan_bool(parsed.get("confirm_delete_lobe"))
+        ai_reason = str(parsed.get("reason") or "").strip()
+        cancel_reply = str(parsed.get("cancel_reply") or "").strip()
+        raw_tids = parsed.get("target_lobe_ids")
+        if raw_tids is None and parsed.get("target_lobe_id"):
+            raw_tids = [parsed.get("target_lobe_id")]
+        elif isinstance(raw_tids, str):
+            raw_tids = [raw_tids]
+        target_lids: List[str] = []
+        if isinstance(raw_tids, list):
+            for x in raw_tids:
+                s = str(x or "").strip()
+                if not s:
+                    continue
+                resolved = s if s in by_id else by_name_low.get(s.lower(), "")
+                if resolved and resolved not in target_lids:
+                    target_lids.append(resolved)
+
+        if not confirm or not target_lids:
+            return {
+                "confirm_delete_lobe": False,
+                "reason": ai_reason or "delete_lobe_cancelled_by_ai",
+                "target_lobe_ids": [],
+                "cancel_reply": cancel_reply or "为防误删，本次未删除任何记忆路由。如需删除，请明确指明目标记忆路由名称。",
+                "ms": plan_ms,
+            }
+        return {
+            "confirm_delete_lobe": True,
+            "reason": ai_reason,
+            "target_lobe_ids": target_lids,
+            "cancel_reply": "",
+            "ms": plan_ms,
+        }
+
+    def _plan_merge_lobes_with_ai(
+        self,
+        engine: Any,
+        *,
+        user_text: str,
+        dec: RouteDecision,
+        history_digest: str,
+        thinking_level: Optional[str],
+        thinking_parts: List[str],
+    ) -> Generator[Dict[str, Any], None, Dict[str, Any]]:
+        """Stage-2 AI Route Merge Planner: verifies source route(s) -> dest route direct KV Cache merge."""
+        t0 = time.perf_counter()
+        catalog, by_id, by_name_low, cur_model_name, other_model_lobes, candidates = (
+            self._gather_route_plan_context(
+                engine, user_text=user_text, dec=dec, history_digest=history_digest
+            )
+        )
+        stage1_hint = {
+            "reason": dec.reason,
+            "source_lobe_id": dec.source_lobe_id,
+            "target_lobe_ids": list(dec.target_lobe_ids),
+            "new_dest_name": dec.new_lobe_name,
+            "new_dest_description": dec.new_lobe_description,
+        }
+        parsed: Optional[Dict[str, Any]] = None
+        if hasattr(engine, "stream_chat_v9"):
+            header = "\n[阶段 2 · AI 复核并规划记忆路由合并方案]\n"
+            thinking_parts.append(header)
+            yield {"thinking_delta": header}
+            yield {
+                "router_stage": "checking_existing",
+                "step": 3,
+                "message": "🧠 正在由 AI 核对源路由与目标路由并规划 KV Cache 直接合并方案…",
+            }
+            prompt = _build_merge_lobe_plan_prompt(
+                user_text,
+                history_digest=history_digest,
+                catalog=catalog,
+                other_model_lobes=other_model_lobes,
+                current_model_name=cur_model_name,
+                candidate_engrams_by_lobe=candidates,
+                stage1_hint=stage1_hint,
+            )
+            m_think, m_budget = _stage_thinking_policy(thinking_level)
+            if m_think != "off" and m_budget is not None:
+                m_budget = max(m_budget, 512)
+            try:
+                raw = yield from self._llm_collect(
+                    engine,
+                    prompt,
+                    max_tokens=640,
+                    thinking_level=m_think,
+                    thinking_budget=m_budget,
+                    thinking_parts=thinking_parts,
+                )
+                parsed = _extract_json_object(raw)
+            except Exception as exc:
+                note = f"[AI 路由合并规划失败：{exc}]\n"
+                thinking_parts.append(note)
+                yield {"thinking_delta": note}
+
+        plan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if not isinstance(parsed, dict):
+            return {
+                "confirm_merge": False,
+                "reason": "merge_lobe_plan_unparseable",
+                "source_lobe_ids": [],
+                "dest_lobe_id": "",
+                "new_dest_name": "",
+                "new_dest_description": "",
+                "cancel_reply": "AI 路由合并规划未能生成有效结构化方案，为避免误操作，本次未合并或删除任何记忆路由。",
+                "ms": plan_ms,
+            }
+
+        confirm = self._parse_plan_bool(parsed.get("confirm_merge"))
+        ai_reason = str(parsed.get("reason") or "").strip()
+        cancel_reply = str(parsed.get("cancel_reply") or "").strip()
+        if not confirm:
+            return {
+                "confirm_merge": False,
+                "reason": ai_reason or "merge_cancelled_by_ai",
+                "source_lobe_ids": [],
+                "dest_lobe_id": "",
+                "new_dest_name": "",
+                "new_dest_description": "",
+                "cancel_reply": cancel_reply or "AI 判断当前不需要执行记忆路由合并，未改动任何记忆路由。",
+                "ms": plan_ms,
+            }
+
+        raw_dest = str(parsed.get("dest_lobe_id") or parsed.get("target_lobe_id") or "").strip()
+        dest_lid = raw_dest if raw_dest in by_id else by_name_low.get(raw_dest.lower(), "")
+
+        raw_srcs = parsed.get("source_lobe_ids")
+        if raw_srcs is None and parsed.get("source_lobe_id"):
+            raw_srcs = [parsed.get("source_lobe_id")]
+        elif isinstance(raw_srcs, str):
+            raw_srcs = [raw_srcs]
+        src_lids: List[str] = []
+        if isinstance(raw_srcs, list):
+            for x in raw_srcs:
+                s = str(x or "").strip()
+                if not s:
+                    continue
+                resolved = s if s in by_id else by_name_low.get(s.lower(), "")
+                if resolved and resolved != dest_lid and resolved not in src_lids:
+                    src_lids.append(resolved)
+
+        new_dest_name = str(parsed.get("new_dest_name") or "").strip()[:120]
+        new_dest_desc = str(parsed.get("new_dest_description") or "").strip()[:500]
+        if not dest_lid or not src_lids:
+            return {
+                "confirm_merge": False,
+                "reason": ai_reason or "merge_endpoints_invalid",
+                "source_lobe_ids": [],
+                "dest_lobe_id": "",
+                "new_dest_name": "",
+                "new_dest_description": "",
+                "cancel_reply": cancel_reply or "未能确定当前模型下待合并的源路由与目标路由（二者必须存在且不同），本次未执行合并。",
+                "ms": plan_ms,
+            }
+        return {
+            "confirm_merge": True,
+            "reason": ai_reason,
+            "source_lobe_ids": src_lids,
+            "dest_lobe_id": dest_lid,
+            "new_dest_name": new_dest_name,
+            "new_dest_description": new_dest_desc,
+            "cancel_reply": "",
             "ms": plan_ms,
         }
 
@@ -4342,6 +5655,557 @@ class CoreRouterManager:
             }
             return
 
+        # ----- 1.2) EDIT LOBE (100% AI-driven rename & description editing) -----
+        if dec.action == "edit_lobe":
+            plan = yield from self._plan_edit_lobe_with_ai(
+                engine,
+                user_text=user_text,
+                dec=dec,
+                history_digest=history_digest,
+                thinking_level=thinking_level,
+                thinking_parts=thinking_parts,
+            )
+            plan_ms = float(plan.get("ms") or 0.0)
+            if not plan.get("confirm_edit"):
+                msg = str(plan.get("cancel_reply") or "AI 判断当前不需要编辑记忆路由，未做任何更改。")
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "edit_lobe",
+                        "reason": str(plan.get("reason") or "edit_cancelled_by_ai"),
+                        "timings_ms": {**dict(dec.timings_ms or {}), "edit_plan_ms": plan_ms},
+                    },
+                }
+                return
+
+            target_lid = str(plan.get("target_lobe_id") or "")
+            if (
+                not target_lid
+                or target_lid not in engine.lobes
+                or getattr(engine.lobes[target_lid], "lobe_type", "normal") == "router"
+                or not engine._is_lobe_compatible_with_path(engine.lobes[target_lid], engine.current_model_path)
+            ):
+                msg = "未能定位到当前模型下可编辑的目标记忆路由，未执行任何修改。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {"ok": False, "action": "edit_lobe", "reason": "target_lobe_not_found"},
+                }
+                return
+
+            if dec.project_name:
+                scoped_pid = find_project_lobe_id(engine, dec.project_name)
+                if scoped_pid != target_lid:
+                    msg = f"调用方已限定项目作用域「{dec.project_name}」，禁止跨项目编辑其他记忆路由。"
+                    yield {"delta": msg}
+                    yield {
+                        "done": True,
+                        "answer": msg,
+                        "thinking": "".join(thinking_parts),
+                        "router_result": {"ok": False, "action": "edit_lobe", "reason": "project_scope_mismatch"},
+                    }
+                    return
+
+            info = engine.lobes[target_lid]
+            old_name = str(info.name)
+            old_desc = str(getattr(info, "description", "") or "")
+            req_new_name = str(plan.get("new_name") or "").strip()
+            req_new_desc = str(plan.get("new_description") or "").strip()
+            eff_name = req_new_name if (req_new_name and req_new_name != old_name) else None
+            eff_desc = req_new_desc if (req_new_desc and req_new_desc != old_desc) else None
+
+            if eff_name is None and eff_desc is None:
+                msg = f"记忆路由「{old_name}」（`{target_lid}`）的名称与简介均未发生变化，无需修改。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": True,
+                        "action": "edit_lobe",
+                        "no_change": True,
+                        "lobe_id": target_lid,
+                        "lobe_name": old_name,
+                        "description": old_desc,
+                    },
+                }
+                return
+
+            if eff_name is not None:
+                for item in self.get_global_catalog(engine):
+                    if str(item["lobe_id"]) != target_lid and str(item["name"]).strip().lower() == eff_name.lower():
+                        msg = (
+                            f"无法将「{old_name}」重命名为「{eff_name}」："
+                            f"已存在同名记忆路由「{item['name']}」（ID: `{item['lobe_id']}`）。"
+                            "如需将二者合二为一，请使用合并记忆路由功能。"
+                        )
+                        yield {"delta": msg}
+                        yield {
+                            "done": True,
+                            "answer": msg,
+                            "thinking": "".join(thinking_parts),
+                            "router_result": {
+                                "ok": False,
+                                "action": "edit_lobe",
+                                "reason": "duplicate_lobe_name",
+                                "lobe_id": target_lid,
+                                "conflict_lobe_id": item["lobe_id"],
+                            },
+                        }
+                        return
+
+            yield {
+                "router_stage": "writing",
+                "step": 4,
+                "message": f"✏️ 正在更新记忆路由「{old_name}」的元信息并同步核心路由…",
+            }
+            t_e0 = time.perf_counter()
+            engine.update_lobe_settings(target_lid, name=eff_name, description=eff_desc)
+            edit_ms = round((time.perf_counter() - t_e0) * 1000.0, 1)
+            t_ps0 = time.perf_counter()
+            self.sync_router_catalog(engine, force=False)
+            post_sync_ms = round((time.perf_counter() - t_ps0) * 1000.0, 1)
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            timings = {
+                **dict(dec.timings_ms or {}),
+                "edit_plan_ms": plan_ms,
+                "edit_ms": edit_ms,
+                "post_sync_ms": post_sync_ms,
+                "total_ms": total_ms,
+            }
+            t_line = (
+                f"⏱ 耗时定位：意图路由 {_fmt_ms(float(timings.get('router_llm_ms', 0.0)))} · "
+                f"AI 编辑规划 {_fmt_ms(plan_ms)} · 更新路由 {_fmt_ms(edit_ms)} · "
+                f"目录同步 {_fmt_ms(post_sync_ms)} · 总计 {_fmt_ms(total_ms)}\n"
+            )
+            thinking_parts.append(t_line)
+            yield {"thinking_delta": t_line}
+
+            final_name = str(engine.lobes[target_lid].name)
+            final_desc = str(getattr(engine.lobes[target_lid], "description", "") or "")
+            change_lines = [f"- 路由 ID：`{target_lid}`"]
+            if eff_name is not None:
+                change_lines.append(f"- 名称变更：「{old_name}」 → 「{final_name}」")
+            else:
+                change_lines.append(f"- 路由名称：「{final_name}」（未变更）")
+            if eff_desc is not None:
+                change_lines.append(f"- 新简介：{final_desc}")
+            else:
+                change_lines.append(f"- 路由简介：{final_desc or '(无简介)'}（未变更）")
+            msg = "✏️ 已完成记忆路由编辑并自动同步至核心路由记忆（3-bit KV）与感知胶囊：\n" + "\n".join(change_lines)
+            yield {"delta": msg}
+            yield {
+                "done": True,
+                "answer": msg,
+                "thinking": "".join(thinking_parts),
+                "router_result": {
+                    "ok": True,
+                    "action": "edit_lobe",
+                    "lobe_id": target_lid,
+                    "old_name": old_name,
+                    "lobe_name": final_name,
+                    "old_description": old_desc,
+                    "description": final_desc,
+                    "renamed": eff_name is not None,
+                    "description_updated": eff_desc is not None,
+                    "elapsed_ms": total_ms,
+                    "timings_ms": timings,
+                },
+            }
+            return
+
+        # ----- 1.3) DELETE LOBE (100% AI-driven verification & full route + KV Cache deletion) -----
+        if dec.action == "delete_lobe":
+            plan = yield from self._plan_delete_lobe_with_ai(
+                engine,
+                user_text=user_text,
+                dec=dec,
+                history_digest=history_digest,
+                thinking_level=thinking_level,
+                thinking_parts=thinking_parts,
+            )
+            plan_ms = float(plan.get("ms") or 0.0)
+            if not plan.get("confirm_delete_lobe"):
+                msg = str(plan.get("cancel_reply") or "AI 判断暂不执行记忆路由删除，未移除任何路由或数据。")
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "delete_lobe",
+                        "reason": str(plan.get("reason") or "delete_lobe_cancelled_by_ai"),
+                        "timings_ms": {**dict(dec.timings_ms or {}), "delete_lobe_plan_ms": plan_ms},
+                    },
+                }
+                return
+
+            scoped_pid = find_project_lobe_id(engine, dec.project_name) if dec.project_name else None
+            valid_targets: List[str] = []
+            for lid in plan.get("target_lobe_ids") or []:
+                if (
+                    lid in engine.lobes
+                    and getattr(engine.lobes[lid], "lobe_type", "normal") != "router"
+                    and engine._is_lobe_compatible_with_path(engine.lobes[lid], engine.current_model_path)
+                ):
+                    if dec.project_name and lid != scoped_pid:
+                        continue
+                    valid_targets.append(lid)
+
+            if not valid_targets:
+                msg = "未能定位到当前模型下可删除的目标记忆路由（系统核心路由与跨模型/跨项目路由受保护），未执行删除。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "delete_lobe",
+                        "reason": "target_lobe_not_deletable",
+                    },
+                }
+                return
+
+            del_names_preview = "、".join(f"「{engine.lobes[lid].name}」" for lid in valid_targets)
+            yield {
+                "router_stage": "writing",
+                "step": 4,
+                "message": f"🗑️ 正在彻底删除记忆路由 {del_names_preview} 及其 KV Cache / 索引…",
+            }
+            t_d0 = time.perf_counter()
+            deleted_items: List[Dict[str, Any]] = []
+            total_deleted_memories = 0
+            for lid in valid_targets:
+                res = engine.delete_lobe(lid)
+                if isinstance(res, dict) and res.get("ok"):
+                    mc = int(res.get("deleted_memories", 0) or 0)
+                    total_deleted_memories += mc
+                    deleted_items.append(
+                        {
+                            "lobe_id": lid,
+                            "lobe_name": str(res.get("deleted_lobe_name") or lid),
+                            "deleted_memories": mc,
+                        }
+                    )
+            del_ms = round((time.perf_counter() - t_d0) * 1000.0, 1)
+            t_ps0 = time.perf_counter()
+            self.sync_router_catalog(engine, force=True)
+            post_sync_ms = round((time.perf_counter() - t_ps0) * 1000.0, 1)
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            timings = {
+                **dict(dec.timings_ms or {}),
+                "delete_lobe_plan_ms": plan_ms,
+                "delete_lobe_ms": del_ms,
+                "post_sync_ms": post_sync_ms,
+                "total_ms": total_ms,
+            }
+            t_line = (
+                f"⏱ 耗时定位：意图路由 {_fmt_ms(float(timings.get('router_llm_ms', 0.0)))} · "
+                f"AI 删除核对 {_fmt_ms(plan_ms)} · 物理清除 {_fmt_ms(del_ms)} · "
+                f"目录同步 {_fmt_ms(post_sync_ms)} · 总计 {_fmt_ms(total_ms)}\n"
+            )
+            thinking_parts.append(t_line)
+            yield {"thinking_delta": t_line}
+
+            if not deleted_items:
+                msg = "记忆路由删除失败：未能成功移除目标记忆路由。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {"ok": False, "action": "delete_lobe", "reason": "delete_failed"},
+                }
+                return
+
+            item_lines = [
+                f"- 「{it['lobe_name']}」（ID: `{it['lobe_id']}`，共清除 {it['deleted_memories']} 条记忆及对应 KV Cache / 索引）"
+                for it in deleted_items
+            ]
+            msg = (
+                "🗑️ 已彻底删除指定记忆路由并同步更新核心路由记忆（3-bit KV）：\n"
+                + "\n".join(item_lines)
+            )
+            yield {"delta": msg}
+            yield {
+                "done": True,
+                "answer": msg,
+                "thinking": "".join(thinking_parts),
+                "router_result": {
+                    "ok": True,
+                    "action": "delete_lobe",
+                    "lobe_id": deleted_items[0]["lobe_id"],
+                    "lobe_name": deleted_items[0]["lobe_name"],
+                    "deleted_lobes": deleted_items,
+                    "deleted_lobe_ids": [it["lobe_id"] for it in deleted_items],
+                    "deleted_memories": total_deleted_memories,
+                    "elapsed_ms": total_ms,
+                    "timings_ms": timings,
+                },
+            }
+            return
+
+        # ----- 1.4) MERGE LOBES (100% AI-driven direct KV Cache migration + old route & KV deletion) -----
+        if dec.action == "merge_lobes":
+            plan = yield from self._plan_merge_lobes_with_ai(
+                engine,
+                user_text=user_text,
+                dec=dec,
+                history_digest=history_digest,
+                thinking_level=thinking_level,
+                thinking_parts=thinking_parts,
+            )
+            plan_ms = float(plan.get("ms") or 0.0)
+            if not plan.get("confirm_merge"):
+                msg = str(plan.get("cancel_reply") or "AI 判断当前不需要执行记忆路由合并，未改动任何记忆路由。")
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "merge_lobes",
+                        "reason": str(plan.get("reason") or "merge_cancelled_by_ai"),
+                        "timings_ms": {**dict(dec.timings_ms or {}), "merge_plan_ms": plan_ms},
+                    },
+                }
+                return
+
+            if dec.project_name:
+                msg = (
+                    f"当前调用限定在单个项目作用域「{dec.project_name}」内，无法跨路由合并不同记忆路由。"
+                    "如需合并路由，请在全局路由下发起请求（不传单一 project 限定）。"
+                )
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "merge_lobes",
+                        "reason": "cross_project_merge_blocked",
+                    },
+                }
+                return
+
+            dest_lid = str(plan.get("dest_lobe_id") or "")
+            src_lids = [
+                str(sid)
+                for sid in (plan.get("source_lobe_ids") or [])
+                if sid and str(sid) != dest_lid
+            ]
+            if (
+                not dest_lid
+                or dest_lid not in engine.lobes
+                or getattr(engine.lobes[dest_lid], "lobe_type", "normal") == "router"
+                or not engine._is_lobe_compatible_with_path(engine.lobes[dest_lid], engine.current_model_path)
+            ):
+                msg = "未能定位到当前模型下有效的目标记忆路由，未执行合并。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {"ok": False, "action": "merge_lobes", "reason": "dest_lobe_not_found"},
+                }
+                return
+
+            valid_src_lids = [
+                sid
+                for sid in src_lids
+                if sid in engine.lobes
+                and getattr(engine.lobes[sid], "lobe_type", "normal") != "router"
+                and engine._is_lobe_compatible_with_path(engine.lobes[sid], engine.current_model_path)
+            ]
+            if not valid_src_lids:
+                msg = "未能定位到当前模型下有效的待合并源记忆路由（系统核心路由与跨模型路由不可合并），未执行合并。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {"ok": False, "action": "merge_lobes", "reason": "source_lobe_not_found"},
+                }
+                return
+
+            if not hasattr(engine, "merge_lobes"):
+                msg = "当前引擎实例不支持记忆路由直接合并（缺少 merge_lobes 能力），未执行操作。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {"ok": False, "action": "merge_lobes", "reason": "engine_merge_unsupported"},
+                }
+                return
+
+            dest_name_before = str(engine.lobes[dest_lid].name)
+            src_names_list = [str(engine.lobes[sid].name) for sid in valid_src_lids]
+            src_names_fmt = "、".join(f"「{n}」" for n in src_names_list)
+            yield {
+                "router_stage": "writing",
+                "step": 4,
+                "message": f"🔀 正在将 {src_names_fmt} 的全部数据与 KV Cache 直接迁移合并至「{dest_name_before}」并清理旧路由 KV Cache…",
+            }
+
+            t_m0 = time.perf_counter()
+            per_source_results: List[Dict[str, Any]] = []
+            total_migrated = 0
+            total_kv_slots_migrated = 0
+            kv_modes: List[str] = []
+            transferred_projects: List[str] = []
+            merge_error = ""
+            for sid in valid_src_lids:
+                try:
+                    mres = engine.merge_lobes(sid, dest_lid, delete_source=True)
+                    per_source_results.append(mres)
+                    total_migrated += int(mres.get("migrated_count", 0) or 0)
+                    total_kv_slots_migrated += int(mres.get("kv_slots_migrated", 0) or 0)
+                    km = str(mres.get("kv_migration_mode") or "")
+                    if km and km not in kv_modes:
+                        kv_modes.append(km)
+                    pt = str(mres.get("project_transferred") or "")
+                    if pt:
+                        transferred_projects.append(pt)
+                except Exception as exc:
+                    merge_error = str(exc)
+                    break
+
+            # Optional post-merge rename / description update if explicitly planned by AI.
+            post_renamed = False
+            post_desc_updated = False
+            new_dest_name = str(plan.get("new_dest_name") or "").strip()
+            new_dest_desc = str(plan.get("new_dest_description") or "").strip()
+            if per_source_results and (new_dest_name or new_dest_desc) and hasattr(engine, "update_lobe_settings"):
+                cur_dst = engine.lobes[dest_lid]
+                eff_n = None
+                if new_dest_name and new_dest_name != cur_dst.name:
+                    conflict = any(
+                        str(c["lobe_id"]) != dest_lid and str(c["name"]).strip().lower() == new_dest_name.lower()
+                        for c in self.get_global_catalog(engine)
+                    )
+                    if not conflict:
+                        eff_n = new_dest_name
+                eff_d = new_dest_desc if (new_dest_desc and new_dest_desc != (getattr(cur_dst, "description", "") or "")) else None
+                if eff_n is not None or eff_d is not None:
+                    engine.update_lobe_settings(dest_lid, name=eff_n, description=eff_d)
+                    post_renamed = eff_n is not None
+                    post_desc_updated = eff_d is not None
+
+            merge_ms = round((time.perf_counter() - t_m0) * 1000.0, 1)
+            t_ps0 = time.perf_counter()
+            self.sync_router_catalog(engine, force=True)
+            post_sync_ms = round((time.perf_counter() - t_ps0) * 1000.0, 1)
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            timings = {
+                **dict(dec.timings_ms or {}),
+                "merge_plan_ms": plan_ms,
+                "merge_ms": merge_ms,
+                "post_sync_ms": post_sync_ms,
+                "total_ms": total_ms,
+            }
+            t_line = (
+                f"⏱ 耗时定位：意图路由 {_fmt_ms(float(timings.get('router_llm_ms', 0.0)))} · "
+                f"AI 合并规划 {_fmt_ms(plan_ms)} · KV Cache 迁移与清理 {_fmt_ms(merge_ms)} · "
+                f"目录同步 {_fmt_ms(post_sync_ms)} · 总计 {_fmt_ms(total_ms)}\n"
+            )
+            thinking_parts.append(t_line)
+            yield {"thinking_delta": t_line}
+
+            if merge_error and not per_source_results:
+                msg = f"⚠️ 记忆路由合并失败（已保持原路由完好未删）：{merge_error}"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "merge_lobes",
+                        "reason": "merge_failed",
+                        "error": merge_error,
+                        "timings_ms": timings,
+                    },
+                }
+                return
+
+            dest_name_final = str(engine.lobes[dest_lid].name)
+            dest_total_memories = int(per_source_results[-1].get("dest_total_memories", 0) or 0)
+            dest_total_slots = int(per_source_results[-1].get("dest_total_slots", 0) or 0)
+            kv_mode_labels = {
+                "direct_kv_cache": "KV Cache 直接张量迁移（RoPE 位置对齐，零重算）",
+                "direct_kv_cache+catchup": "KV Cache 直接张量迁移 + 未凝练条目补齐",
+                "direct_neural_index": "神经索引直接张量迁移（零重算）",
+                "direct_neural_index+catchup": "神经索引直接张量迁移 + 未索引条目补齐",
+                "compiled_into_dest_kv": "跨模式无损写入并增量编译至目标 KV Cache",
+                "compiled_into_dest_index": "跨模式无损写入并增量编译至目标神经索引",
+                "empty_source": "空源路由直接合并清理",
+                "sqlite_only": "原文库全量无损迁移",
+            }
+            mode_desc = "、".join(kv_mode_labels.get(m, m) for m in kv_modes) or "全量迁移"
+            detail_lines = [
+                f"- 源路由（已合并并彻底删除旧路由及旧 KV Cache）：" + "、".join(
+                    f"「{r['source_lobe_name']}」（`{r['source_lobe_id']}`，迁移 {r['migrated_count']} 条）"
+                    for r in per_source_results
+                ),
+                f"- 目标路由：「{dest_name_final}」（`{dest_lid}`，合并后共 {dest_total_memories} 条记忆）",
+                f"- 迁移方式：{mode_desc}" + (f"（迁移槽位/单元 {total_kv_slots_migrated}，目标总计 {dest_total_slots}）" if dest_total_slots else ""),
+            ]
+            if transferred_projects:
+                detail_lines.append(f"- 项目绑定继承：已自动继承项目名「{transferred_projects[0]}」")
+            if post_renamed:
+                detail_lines.append(f"- 合并后重命名：「{dest_name_before}」 → 「{dest_name_final}」")
+            if post_desc_updated:
+                detail_lines.append(f"- 合并后简介：{getattr(engine.lobes[dest_lid], 'description', '')}")
+            if merge_error:
+                detail_lines.append(f"- ⚠️ 部分后续源路由合并中止：{merge_error}")
+
+            msg = (
+                "🔀 已完成记忆路由合并（全部数据无遗漏迁移至目标路由，旧路由与旧 KV Cache 已彻底删除，核心路由已同步）：\n"
+                + "\n".join(detail_lines)
+            )
+            yield {"delta": msg}
+            yield {
+                "done": True,
+                "answer": msg,
+                "thinking": "".join(thinking_parts),
+                "router_result": {
+                    "ok": not bool(merge_error),
+                    "action": "merge_lobes",
+                    "source_lobe_id": per_source_results[0]["source_lobe_id"],
+                    "source_lobe_name": per_source_results[0]["source_lobe_name"],
+                    "source_lobe_ids": [r["source_lobe_id"] for r in per_source_results],
+                    "source_lobe_names": [r["source_lobe_name"] for r in per_source_results],
+                    "lobe_id": dest_lid,
+                    "lobe_name": dest_name_final,
+                    "migrated_count": total_migrated,
+                    "dest_total_memories": dest_total_memories,
+                    "kv_migration_modes": kv_modes,
+                    "kv_slots_migrated": total_kv_slots_migrated,
+                    "dest_total_slots": dest_total_slots,
+                    "source_lobe_deleted": all(bool(r.get("source_lobe_deleted")) for r in per_source_results),
+                    "source_kv_deleted": all(bool(r.get("source_kv_deleted")) for r in per_source_results),
+                    "post_renamed": post_renamed,
+                    "post_desc_updated": post_desc_updated,
+                    "per_source_results": per_source_results,
+                    "error": merge_error,
+                    "elapsed_ms": total_ms,
+                    "timings_ms": timings,
+                },
+            }
+            return
+
         # ----- 1.5) MOVE MEMORY (100% AI-driven verification, source/destination planning, and execution) -----
         if dec.action == "move_memory":
             plan = yield from self._plan_move_with_ai(
@@ -4371,7 +6235,11 @@ class CoreRouterManager:
                 return
 
             source_lid = str(plan.get("source_lobe_id") or "")
-            if not source_lid or source_lid not in engine.lobes:
+            if (
+                not source_lid
+                or source_lid not in engine.lobes
+                or getattr(engine.lobes[source_lid], "lobe_type", "normal") == "router"
+            ):
                 msg = (
                     "未能定位到当前模型下的原记忆分类（未创建分类，也未执行移动）。"
                     "请确认已切换到包含该分类的模型，或说明原分类名称与记忆编号。"
@@ -4390,12 +6258,114 @@ class CoreRouterManager:
                 return
 
             src_name = engine.lobes[source_lid].name
-            all_src_rows = {int(r["engram_id"]): r for r in engine.list_lobe_engrams(source_lid, limit=300)}
-            source_rows = [all_src_rows[eid] for eid in (plan.get("source_engram_ids") or []) if eid in all_src_rows]
+            all_src_rows = {int(r["engram_id"]): r for r in self._list_all_lobe_engrams(engine, source_lid)}
+            move_all = bool(plan.get("move_all_from_source"))
+            delete_source_lobe = bool(move_all and plan.get("delete_source_lobe"))
+
+            dest_lid = str(plan.get("dest_lobe_id") or "")
+            if dest_lid and (
+                dest_lid not in engine.lobes
+                or dest_lid == source_lid
+                or getattr(engine.lobes[dest_lid], "lobe_type", "normal") == "router"
+            ):
+                dest_lid = ""
+            new_dest_name = str(plan.get("new_lobe_name") or "").strip()
+            new_dest_desc = str(plan.get("new_lobe_description") or dec.new_lobe_description or "").strip()
+
+            if move_all:
+                source_rows = [all_src_rows[eid] for eid in sorted(all_src_rows.keys())]
+            else:
+                source_rows = [
+                    all_src_rows[eid]
+                    for eid in (plan.get("source_engram_ids") or [])
+                    if eid in all_src_rows
+                ]
+
             if not source_rows:
+                if not all_src_rows:
+                    if move_all and delete_source_lobe and (dest_lid or new_dest_name):
+                        t_m0 = time.perf_counter()
+                        auto_created_dest = None
+                        if not dest_lid:
+                            desc = _fit_description_200(new_dest_name, new_dest_desc, "")
+                            auto_created_dest = self._create_global_lobe(
+                                engine, new_dest_name, desc, dec.project_name
+                            )
+                            dest_lid = str(auto_created_dest["lobe_id"])
+                        dest_name = engine.lobes[dest_lid].name
+                        source_lobe_deleted = self._cleanup_merged_empty_source_lobe(
+                            engine, source_lid, dest_lid
+                        )
+                        move_ms = round((time.perf_counter() - t_m0) * 1000.0, 1)
+                        self.sync_router_catalog(engine, force=False)
+                        total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        timings = {
+                            **dict(dec.timings_ms or {}),
+                            "move_plan_ms": plan_ms,
+                            "move_ms": move_ms,
+                            "total_ms": total_ms,
+                        }
+                        created_tag = "（已自动新建分类）" if auto_created_dest else ""
+                        cleanup_txt = (
+                            f"，并已移除空的原分类「{src_name}」（`{source_lid}`）"
+                            if source_lobe_deleted
+                            else ""
+                        )
+                        msg = (
+                            f"📦 原记忆分类「{src_name}」（`{source_lid}`）当前已无记忆条目（0 条），"
+                            f"已完成向目标分类「{dest_name}」（`{dest_lid}`{created_tag}）的分类合并{cleanup_txt}。"
+                        )
+                        yield {"delta": msg}
+                        yield {
+                            "done": True,
+                            "answer": msg,
+                            "thinking": "".join(thinking_parts),
+                            "router_result": {
+                                "ok": True,
+                                "action": "move_memory",
+                                "source_lobe_id": source_lid,
+                                "source_lobe_name": src_name,
+                                "source_engram_id": None,
+                                "source_engram_ids": [],
+                                "lobe_id": dest_lid,
+                                "lobe_name": dest_name,
+                                "engram_id": None,
+                                "engram_ids": [],
+                                "auto_created_lobe": bool(auto_created_dest),
+                                "moved_all_from_source": True,
+                                "source_lobe_deleted": source_lobe_deleted,
+                                "deduplicated_in_destination": False,
+                                "deduplicated_count": 0,
+                                "moved_content": "",
+                                "remaining_source_memories": 0,
+                                "verify_status": "",
+                                "elapsed_ms": total_ms,
+                                "timings_ms": timings,
+                            },
+                        }
+                        return
+                    msg = f"原记忆分类「{src_name}」（`{source_lid}`）当前已无任何记忆条目（0 条），无需执行迁移。"
+                    yield {"delta": msg}
+                    yield {
+                        "done": True,
+                        "answer": msg,
+                        "thinking": "".join(thinking_parts),
+                        "router_result": {
+                            "ok": False,
+                            "action": "move_memory",
+                            "source_lobe_id": source_lid,
+                            "source_lobe_name": src_name,
+                            "reason": "source_category_empty",
+                        },
+                    }
+                    return
+                sorted_existing_ids = sorted(all_src_rows.keys())
+                avail_ids_fmt = "、".join(f"`#{eid}`" for eid in sorted_existing_ids[:15])
+                if len(sorted_existing_ids) > 15:
+                    avail_ids_fmt += f" 等共 {len(sorted_existing_ids)} 条"
                 msg = (
                     f"未在记忆分类「{src_name}」（`{source_lid}`）中找到 AI 指定的待移动记忆编号（未执行移动）。"
-                    "请提供具体的记忆编号（如 `#2`）。"
+                    f"当前该分类现有记忆编号：{avail_ids_fmt}；请提供具体的记忆编号（如 `#{sorted_existing_ids[0]}`），或直接说明「全部迁移过去」。"
                 )
                 yield {"delta": msg}
                 yield {
@@ -4411,13 +6381,10 @@ class CoreRouterManager:
                 }
                 return
 
-            dest_lid = str(plan.get("dest_lobe_id") or "")
-            if dest_lid and (dest_lid not in engine.lobes or dest_lid == source_lid):
-                dest_lid = ""
-            new_dest_name = str(plan.get("new_lobe_name") or "").strip()
-            new_dest_desc = str(plan.get("new_lobe_description") or dec.new_lobe_description or "").strip()
             if not dest_lid and not new_dest_name:
-                eids_txt = "、".join(f"`#{int(r['engram_id'])}`" for r in source_rows)
+                eids_txt = "、".join(f"`#{int(r['engram_id'])}`" for r in source_rows[:12])
+                if len(source_rows) > 12:
+                    eids_txt += f" 等共 {len(source_rows)} 条"
                 msg = (
                     f"已定位到「{src_name}」中的记忆 {eids_txt}，但 AI 未能确定目标分类（未执行移动）。\n"
                     f"请明确说明要移入哪个已有分类，或希望新建什么名称的分类。"
@@ -4448,10 +6415,17 @@ class CoreRouterManager:
 
             dest_name = engine.lobes[dest_lid].name
             src_eids = [int(r["engram_id"]) for r in source_rows]
+            if move_all and delete_source_lobe:
+                stage_msg = f"📦 正在将「{src_name}」的全部 {len(src_eids)} 条记忆合并至「{dest_name}」…"
+            elif move_all:
+                stage_msg = f"📦 正在将「{src_name}」的全部 {len(src_eids)} 条记忆迁移至「{dest_name}」…"
+            else:
+                ids_short = ", ".join(f"#{x}" for x in src_eids[:12]) + ("…" if len(src_eids) > 12 else "")
+                stage_msg = f"📦 正在将「{src_name}」的记忆 {ids_short} 移动至「{dest_name}」…"
             yield {
                 "router_stage": "writing",
                 "step": 4,
-                "message": f"📦 正在将「{src_name}」的记忆 {', '.join(f'#{x}' for x in src_eids)} 移动至「{dest_name}」…",
+                "message": stage_msg,
             }
             new_eids: List[int] = []
             deduped_count = 0
@@ -4472,6 +6446,11 @@ class CoreRouterManager:
                     last_verify_status = str(imp.get("verify_status") or "")
                 res_del = engine.delete_memory(s_eid, lobe_id=source_lid)
 
+            rem_cnt = int(res_del.get("remaining_memories", 0))
+            source_lobe_deleted = False
+            if delete_source_lobe and rem_cnt == 0:
+                source_lobe_deleted = self._cleanup_merged_empty_source_lobe(engine, source_lid, dest_lid)
+
             move_ms = round((time.perf_counter() - t_m0) * 1000.0, 1)
             self.sync_router_catalog(engine, force=False)
             total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -4489,22 +6468,37 @@ class CoreRouterManager:
             yield {"thinking_delta": t_line}
             created_tag = "（已自动新建分类）" if auto_created_dest else ""
             preview = first_raw[:200] + ("…" if len(first_raw) > 200 else "")
-            src_ids_fmt = "、".join(f"`#{x}`" for x in src_eids)
-            new_ids_fmt = "、".join(f"`#{x}`" for x in dict.fromkeys(new_eids))
+            src_ids_fmt = "、".join(f"`#{x}`" for x in src_eids[:12])
+            if len(src_eids) > 12:
+                src_ids_fmt += f" 等共 {len(src_eids)} 条"
+            uniq_new_eids = list(dict.fromkeys(new_eids))
+            new_ids_fmt = "、".join(f"`#{x}`" for x in uniq_new_eids[:12])
+            if len(uniq_new_eids) > 12:
+                new_ids_fmt += f" 等共 {len(uniq_new_eids)} 条"
             deduped_all = deduped_count == len(source_rows)
+            partial_dedup_line = (
+                f"\n- 去重合并：共处理 {len(source_rows)} 条，其中 {deduped_count} 条与目标分类已有记忆重复，已自动去重"
+                if (0 < deduped_count < len(source_rows))
+                else ""
+            )
+            if source_lobe_deleted:
+                source_tail_line = f"- 原分类状态：已将「{src_name}」完整合并至「{dest_name}」，空的原分类已自动移除"
+            else:
+                source_tail_line = f"- 原分类剩余记忆：{rem_cnt} 条"
             if deduped_all:
                 msg = (
                     f"📦 目标分类「{dest_name}」（`{dest_lid}`）中已存在相同记忆 {new_ids_fmt}，"
                     f"未重复写入，已直接清理原分类「{src_name}」（`{source_lid}`）中的冗余记忆 {src_ids_fmt}：\n"
                     f"- 记忆内容：{preview}\n"
-                    f"- 原分类剩余记忆：{res_del.get('remaining_memories', 0)} 条"
+                    f"{source_tail_line}"
                 )
             else:
                 msg = (
                     f"📦 已将记忆从「{src_name}」（`{source_lid}` · {src_ids_fmt}）"
                     f"移动至「{dest_name}」（`{dest_lid}`{created_tag} · 新编号 {new_ids_fmt}）：\n"
-                    f"- 迁移内容：{preview}\n"
-                    f"- 原分类剩余记忆：{res_del.get('remaining_memories', 0)} 条"
+                    f"- 迁移内容：{preview}"
+                    f"{partial_dedup_line}\n"
+                    f"{source_tail_line}"
                     f"{self._verify_note(last_verify_status)}"
                 )
             yield {"delta": msg}
@@ -4524,9 +6518,12 @@ class CoreRouterManager:
                     "engram_id": new_eids[0],
                     "engram_ids": new_eids,
                     "auto_created_lobe": bool(auto_created_dest),
+                    "moved_all_from_source": move_all,
+                    "source_lobe_deleted": source_lobe_deleted,
                     "deduplicated_in_destination": deduped_all,
+                    "deduplicated_count": deduped_count,
                     "moved_content": first_raw,
-                    "remaining_source_memories": res_del.get("remaining_memories", 0),
+                    "remaining_source_memories": rem_cnt,
                     "verify_status": last_verify_status,
                     "elapsed_ms": total_ms,
                     "timings_ms": timings,
@@ -4827,15 +6824,97 @@ class CoreRouterManager:
                     },
                 }
                 return
-            target_row = self._locate_target_engram(
-                engine,
-                target_lid,
-                dec.target_engram_id,
-                dec.target_memory_query or user_text,
-                history=history,
-                recent_stored=recent_stored,
-            )
-            if target_row is None:
+            explicit_user_eid = _extract_explicit_engram_id_from_text(user_text)
+            all_rows = self._list_all_lobe_engrams(engine, target_lid)
+            if not all_rows:
+                msg = f"记忆分类「{engine.lobes[target_lid].name}」（`{target_lid}`）当前没有任何记忆条目，无需删除。"
+                yield {"delta": msg}
+                yield {
+                    "done": True,
+                    "answer": msg,
+                    "thinking": "".join(thinking_parts),
+                    "router_result": {
+                        "ok": False,
+                        "action": "delete_memory",
+                        "lobe_id": target_lid,
+                        "reason": "category_empty",
+                    },
+                }
+                return
+
+            rows_by_id = {int(r["engram_id"]): r for r in all_rows}
+            target_rows: List[Dict[str, Any]] = []
+            plan_ms = 0.0
+
+            if explicit_user_eid is not None:
+                # User explicitly typed `#N` — direct single-record deletion without extra LLM round-trip.
+                row = rows_by_id.get(int(explicit_user_eid))
+                if row is not None:
+                    target_rows = [row]
+            elif hasattr(engine, "stream_chat_v9"):
+                # Semantic / cleanup deletion without explicit `#N`: run Stage-2 AI Delete Planner
+                # over ALL actual timestamped records in `target_lid` to avoid blind snippet mistakes
+                # and support single, batch, or safe cancel+clarify responses!
+                plan = yield from self._plan_delete_with_ai(
+                    engine,
+                    user_text=user_text,
+                    target_lid=target_lid,
+                    dec=dec,
+                    all_rows=all_rows,
+                    history_digest=history_digest,
+                    thinking_level=thinking_level,
+                    thinking_parts=thinking_parts,
+                )
+                plan_ms = float(plan.get("ms") or 0.0)
+                if not plan.get("confirm_delete") or not plan.get("delete_engram_ids"):
+                    total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    timings = {
+                        **dict(dec.timings_ms or {}),
+                        "delete_plan_ms": plan_ms,
+                        "total_ms": total_ms,
+                    }
+                    t_line = (
+                        f"⏱ 耗时定位：意图路由 {_fmt_ms(float(timings.get('router_llm_ms', 0.0)))} · "
+                        f"删除核对 {_fmt_ms(plan_ms)} · 总计 {_fmt_ms(total_ms)}\n"
+                    )
+                    thinking_parts.append(t_line)
+                    yield {"thinking_delta": t_line}
+                    msg = str(plan.get("cancel_reply") or "未确认待删除条目，本次未改动任何记忆。")
+                    yield {"delta": msg}
+                    yield {
+                        "done": True,
+                        "answer": msg,
+                        "thinking": "".join(thinking_parts),
+                        "router_result": {
+                            "ok": False,
+                            "action": "delete_memory",
+                            "lobe_id": target_lid,
+                            "lobe_name": engine.lobes[target_lid].name,
+                            "reason": str(plan.get("reason") or "delete_cancelled_by_ai"),
+                            "cancelled_by_ai": True,
+                            "existing_count": len(all_rows),
+                            "elapsed_ms": total_ms,
+                            "timings_ms": timings,
+                        },
+                    }
+                    return
+                for eid_v in plan["delete_engram_ids"]:
+                    r_obj = rows_by_id.get(int(eid_v))
+                    if r_obj is not None:
+                        target_rows.append(r_obj)
+            else:
+                target_row = self._locate_target_engram(
+                    engine,
+                    target_lid,
+                    dec.target_engram_id,
+                    dec.target_memory_query or user_text,
+                    history=history,
+                    recent_stored=recent_stored,
+                )
+                if target_row is not None:
+                    target_rows = [target_row]
+
+            if not target_rows:
                 msg = (
                     f"未在记忆分类「{engine.lobes[target_lid].name}」（`{target_lid}`）中找到匹配的待删除记忆块。"
                     "请提供更具体的关键词或记忆 ID（如 `#3`）。"
@@ -4853,21 +6932,52 @@ class CoreRouterManager:
                     },
                 }
                 return
+
             t_d0 = time.perf_counter()
-            res_del = engine.delete_memory(int(target_row["engram_id"]), lobe_id=target_lid)
+            deleted_records: List[Dict[str, Any]] = []
+            res_del: Dict[str, Any] = {}
+            for r_obj in target_rows:
+                eid_i = int(r_obj["engram_id"])
+                res_del = engine.delete_memory(eid_i, lobe_id=target_lid)
+                deleted_records.append(r_obj)
             del_ms = round((time.perf_counter() - t_d0) * 1000.0, 1)
             self.sync_router_catalog(engine, force=False)
             total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            timings = {**dict(dec.timings_ms or {}), "delete_ms": del_ms, "total_ms": total_ms}
-            t_line = f"⏱ 耗时定位：意图路由 {_fmt_ms(float(timings.get('router_llm_ms', 0.0)))} · 删除记忆 {_fmt_ms(del_ms)} · 总计 {_fmt_ms(total_ms)}\n"
+            timings = {
+                **dict(dec.timings_ms or {}),
+                **({"delete_plan_ms": plan_ms} if plan_ms > 0 else {}),
+                "delete_ms": del_ms,
+                "total_ms": total_ms,
+            }
+            plan_seg = f" · 删除核对 {_fmt_ms(plan_ms)}" if plan_ms > 0 else ""
+            t_line = f"⏱ 耗时定位：意图路由 {_fmt_ms(float(timings.get('router_llm_ms', 0.0)))}{plan_seg} · 删除记忆 {_fmt_ms(del_ms)} · 总计 {_fmt_ms(total_ms)}\n"
             thinking_parts.append(t_line)
             yield {"thinking_delta": t_line}
-            msg = (
-                f"🗑️ 已从记忆分类「{res_del['lobe_name']}」（`{target_lid}`）精准删除记忆 `#{res_del['deleted_id']}`：\n"
-                f"- 原记录内容：{str(target_row['raw_text'])[:160]}\n"
-                f"- 删除时间：{_iso_ts(time.time())}\n"
-                f"- 分类剩余记忆：{res_del['remaining_memories']} 条"
-            )
+
+            deleted_ids = [int(r["engram_id"]) for r in deleted_records]
+            lobe_nm = str(res_del.get("lobe_name") or engine.lobes[target_lid].name)
+            rem_cnt = int(res_del.get("remaining_memories", 0))
+            if len(deleted_records) == 1:
+                only_row = deleted_records[0]
+                msg = (
+                    f"🗑️ 已从记忆分类「{lobe_nm}」（`{target_lid}`）精准删除记忆 `#{deleted_ids[0]}`：\n"
+                    f"- 原记录内容：{str(only_row['raw_text'])[:160]}\n"
+                    f"- 删除时间：{_iso_ts(time.time())}\n"
+                    f"- 分类剩余记忆：{rem_cnt} 条"
+                )
+            else:
+                item_bullets = []
+                for r_obj in deleted_records:
+                    c_ts = float(r_obj.get("created_at") or 0.0)
+                    c_tag = f"（{_iso_ts(c_ts)}）" if c_ts > 0 else ""
+                    one_line = str(r_obj["raw_text"]).strip().replace("\n", " / ")[:120]
+                    item_bullets.append(f"- `#{int(r_obj['engram_id'])}`{c_tag}：{one_line}")
+                msg = (
+                    f"🗑️ 已从记忆分类「{lobe_nm}」（`{target_lid}`）批量清理 {len(deleted_ids)} 条记忆：\n"
+                    + "\n".join(item_bullets)
+                    + f"\n- 清理时间：{_iso_ts(time.time())}\n"
+                    + f"- 分类剩余记忆：{rem_cnt} 条"
+                )
             yield {"delta": msg}
             yield {
                 "done": True,
@@ -4877,9 +6987,11 @@ class CoreRouterManager:
                     "ok": True,
                     "action": "delete_memory",
                     "lobe_id": target_lid,
-                    "lobe_name": res_del["lobe_name"],
-                    "deleted_id": res_del["deleted_id"],
-                    "remaining_memories": res_del["remaining_memories"],
+                    "lobe_name": lobe_nm,
+                    "deleted_id": deleted_ids[0],
+                    "deleted_ids": deleted_ids,
+                    "deleted_count": len(deleted_ids),
+                    "remaining_memories": rem_cnt,
                     "elapsed_ms": total_ms,
                     "timings_ms": timings,
                 },
@@ -5478,12 +7590,18 @@ class McpCallRecord:
     error: str = ""
     queue_wait_ms: float = 0.0
     exec_ms: float = 0.0
+    project: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
         d["created_time_str"] = _iso_ts(self.created_at)
         d["started_time_str"] = _iso_ts(self.started_at) if self.started_at else ""
         d["finished_time_str"] = _iso_ts(self.finished_at) if self.finished_at else ""
+        d["live_exec_ms"] = (
+            round(max(0.0, time.time() - self.started_at) * 1000.0, 1)
+            if (self.started_at and not self.finished_at)
+            else self.exec_ms
+        )
         return d
 
 
@@ -5624,6 +7742,10 @@ class MemoryRequestScheduler:
         self.router_default_slot_budget: int = fmt["slot_budget"]
         self.router_default_compile_policy: str = fmt["compile_policy"]
         self.router_default_kv_bits: int = fmt["kv_bits"]
+        # Constant-size per-route capsule GDN layer depth (`off` | `top4` | `all`).
+        self.router_capsule_gdn_mode: str = normalize_router_capsule_gdn_mode(
+            cfg.get("router_capsule_gdn_mode")
+        )
 
         self._gate = _FifoConcurrencyGate(self.max_concurrency)
         self._lobe_locks: Dict[str, asyncio.Lock] = {}
@@ -5666,6 +7788,7 @@ class MemoryRequestScheduler:
                 "router_default_slot_budget": int(self.router_default_slot_budget),
                 "router_default_compile_policy": self.router_default_compile_policy,
                 "router_default_kv_bits": int(self.router_default_kv_bits),
+                "router_capsule_gdn_mode": self.router_capsule_gdn_mode,
             },
         )
 
@@ -5687,6 +7810,7 @@ class MemoryRequestScheduler:
             "router_default_slot_budget": int(self.router_default_slot_budget),
             "router_default_compile_policy": self.router_default_compile_policy,
             "router_default_kv_bits": int(self.router_default_kv_bits),
+            "router_capsule_gdn_mode": self.router_capsule_gdn_mode,
             "state_root": str(self.state_root),
             "config_path": str(self.config_path),
         }
@@ -5728,6 +7852,7 @@ class MemoryRequestScheduler:
                     error=str(raw.get("error", "")),
                     queue_wait_ms=float(raw.get("queue_wait_ms", 0.0)),
                     exec_ms=float(raw.get("exec_ms", 0.0)),
+                    project=str(raw.get("project", "")),
                 )
                 if rec.status in ("queued", "waiting_lobe_lock", "routing", "running"):
                     rec.status = "failed"
@@ -5767,6 +7892,7 @@ class MemoryRequestScheduler:
         router_default_slot_budget: Optional[int] = None,
         router_default_compile_policy: Optional[str] = None,
         router_default_kv_bits: Optional[int] = None,
+        router_capsule_gdn_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         if max_concurrency is not None:
             self.max_concurrency = self._gate.set_limit(max_concurrency)
@@ -5809,6 +7935,8 @@ class MemoryRequestScheduler:
             self.router_default_compile_policy = normalize_compile_policy(router_default_compile_policy)
         if router_default_kv_bits is not None:
             self.router_default_kv_bits = normalize_kv_bits(router_default_kv_bits)
+        if router_capsule_gdn_mode is not None:
+            self.router_capsule_gdn_mode = normalize_router_capsule_gdn_mode(router_capsule_gdn_mode)
         self._save_config()
         out = self.get_settings()
         out["ok"] = True
@@ -5824,6 +7952,25 @@ class MemoryRequestScheduler:
             self._records_by_id[r.call_id] = r
         self._save_logs()
         return removed
+
+    def delete_log(self, call_id: str) -> Dict[str, Any]:
+        """Delete a single completed/failed call record while protecting active in-flight calls."""
+        cid = str(call_id or "").strip()
+        if not cid:
+            return {"ok": False, "reason": "empty_id", "removed": 0}
+        rec = self._records_by_id.get(cid)
+        if rec is None:
+            return {"ok": False, "reason": "not_found", "removed": 0}
+        if rec.status in ("queued", "waiting_lobe_lock", "routing", "running"):
+            return {"ok": False, "reason": "active", "removed": 0}
+        kept = [r for r in self._records if r.call_id != cid]
+        self._records.clear()
+        self._records_by_id.clear()
+        for r in kept:
+            self._records.append(r)
+            self._records_by_id[r.call_id] = r
+        self._save_logs()
+        return {"ok": True, "removed": 1, "call_id": cid}
 
     def _get_lobe_lock(self, key: str) -> asyncio.Lock:
         lock = self._lobe_locks.get(key)
@@ -5858,6 +8005,7 @@ class MemoryRequestScheduler:
         client_name: str,
         tool_name: str,
         request_text: str,
+        project: str = "",
     ) -> McpCallRecord:
         self._seq += 1
         rec = McpCallRecord(
@@ -5868,6 +8016,7 @@ class MemoryRequestScheduler:
             tool_name=tool_name,
             request_text=request_text,
             status="queued",
+            project=str(project or "").strip(),
         )
         if len(self._records) == self._records.maxlen:
             evicted = self._records[0]
@@ -6009,6 +8158,7 @@ class MemoryRequestScheduler:
             client_name=client_name,
             tool_name=tool_name,
             request_text=request_text,
+            project=str(project or ""),
         )
         task = AsyncMemoryTask(
             task_id=f"{ASYNC_TASK_ID_PREFIX}{uuid.uuid4().hex[:12]}",
@@ -6170,7 +8320,7 @@ class MemoryRequestScheduler:
             "tasks": [t.to_dict() for t in tasks[: max(1, min(200, int(limit)))]],
         }
 
-    def snapshot(self, limit: int = 80) -> Dict[str, Any]:
+    def snapshot(self, limit: int = 120) -> Dict[str, Any]:
         recs = list(self._records)
         recs.reverse()  # newest first
         active_statuses = {"queued", "waiting_lobe_lock", "routing", "running"}
@@ -6422,6 +8572,7 @@ def import_memory_bundle(
             router_default_slot_budget=s.get("router_default_slot_budget"),
             router_default_compile_policy=s.get("router_default_compile_policy"),
             router_default_kv_bits=s.get("router_default_kv_bits"),
+            router_capsule_gdn_mode=s.get("router_capsule_gdn_mode"),
         )
         settings_applied = True
 

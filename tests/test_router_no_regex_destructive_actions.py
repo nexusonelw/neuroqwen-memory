@@ -111,7 +111,7 @@ class TheHeuristicsOnTheOriginalText(unittest.TestCase):
         )
 
     def test_irreversible_guesses_are_downgraded_and_others_pass_through(self) -> None:
-        for action in ("delete_memory", "update_memory", "move_memory"):
+        for action in ("delete_memory", "update_memory", "move_memory", "edit_lobe", "delete_lobe", "merge_lobes"):
             self.assertEqual(_safe_heuristic_action(action), "chat")
         for action in ("query", "chat", "add_memory", "create_lobe"):
             self.assertEqual(_safe_heuristic_action(action), action)

@@ -157,7 +157,11 @@ def model_dirs() -> List[Path]:
     candidates.append(executable_dir() / "models")
     candidates.append(data_dir() / "models")
     if not is_frozen():
-        candidates.append(Path(__file__).resolve().parents[1] / "models")
+        src_parents = Path(__file__).resolve().parents
+        candidates.append(src_parents[1] / "models")
+        # Support monorepo/workspace checkout layout (<workspace>/models alongside <workspace>/neuroqwen_v9).
+        if len(src_parents) > 2:
+            candidates.append(src_parents[2] / "models")
 
     home = Path.home()
     candidates += [

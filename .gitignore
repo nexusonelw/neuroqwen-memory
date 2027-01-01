@@ -57,3 +57,14 @@ docs/parity_report.json
 .pi-glla/
 .compare_work/
 .claude/
+
+# ---------------------------------------------------------------------------
+# Local-only official website Cloudflare Worker (not open-sourced)
+# ---------------------------------------------------------------------------
+website/
+
+# ---------------------------------------------------------------------------
+# Private official website Cloudflare Worker (deployed online, not open-sourced)
+# ---------------------------------------------------------------------------
+website/
+

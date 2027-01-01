@@ -339,6 +339,17 @@
   };
 
   /** Transformer layer stack (bars). Returns { g, bars[], layerY(i) } with origin at bottom-left. */
+  // ------------------------------------------------------------------ stage size
+  // Read straight off the stage's viewBox, so one player drives both the 16:9
+  // films and the 9:16 (vertical) cut. Scenes and the HUD lay out against these.
+  (function () {
+    const st = document.getElementById('stage');
+    const vb = String((st && st.getAttribute('viewBox')) || '0 0 1920 1080').trim().split(/\s+/).map(Number);
+    NQV.W = vb[2] || 1920;
+    NQV.H = vb[3] || 1080;
+    NQV.PORTRAIT = NQV.H > NQV.W;
+  })();
+
   NQV.makeStack = function (parent, n, w, gap, o) {
     o = o || {};
     const g = NQV.el('g', null, parent);

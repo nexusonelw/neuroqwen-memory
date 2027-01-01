@@ -233,6 +233,23 @@ class _FakeEngine:
             "remaining_memories": len(self.engrams[lobe_id]),
         }
 
+    def delete_lobe(self, lobe_id: str) -> Dict[str, Any]:
+        if lobe_id not in self.lobes:
+            return {"ok": False, "reason": "lobe_not_found"}
+        lobe_name = self.lobes[lobe_id].name
+        cnt = len(self.engrams.get(lobe_id, {}))
+        del self.lobes[lobe_id]
+        self.engrams.pop(lobe_id, None)
+        self.doc_timestamps.pop(lobe_id, None)
+        self.lobe_last_access.pop(lobe_id, None)
+        self.loaded_in_ram.discard(lobe_id)
+        return {
+            "ok": True,
+            "deleted_lobe_id": lobe_id,
+            "deleted_lobe_name": lobe_name,
+            "deleted_memories": cnt,
+        }
+
     def _get_lobe_intuition_meta(self, lobe_id: str) -> Dict[str, Any]:
         return {"exists": True, "kv_bits": self.lobes[lobe_id].kv_bits, "needs_rebuild": False}
 
@@ -2218,10 +2235,262 @@ class AiDrivenMigrationAndDedupTests(unittest.TestCase):
             }
             done_mv = [e for e in hub.stream_routed_request(eng, "把它拿出来,单独创建一个分类") if e.get("done")][-1]
             self.assertTrue(done_mv["router_result"]["ok"])
+            # Single-item move must NOT delete the source category even when it had only 1 item.
+            self.assertIn(memo_lid, eng.lobes)
+            self.assertFalse(done_mv["router_result"]["source_lobe_deleted"])
             move_prompt = next(c["message"] for c in eng.chat_calls if c["message"].startswith(MOVE_PLAN_MARK))
             self.assertIn('"confirm_move":true', move_prompt)
             self.assertIn("把它拿出来，单独创建一个分类", move_prompt)
             self.assertIn("严禁", move_prompt)
+
+    def test_full_category_merge_migrates_all_engrams_deduplicates_and_removes_empty_source_lobe(self) -> None:
+        """
+        One-shot category merge ('把这两个的记忆合并 neuroqwen-memory neuroqwen_v9'):
+          - Stage-1 preserving both categories even when emitted in `target_lobe_ids=[src, dst]`
+          - Stage-2 Move Planner running with >=512 thought budget (no 256-token rule-recitation cutoff)
+          - Migrating >40 memories (45 items, exceeding the 40-item prompt preview) in chronological order
+          - Deduplicating shared entries, deleting the emptied source category, and updating the 3-bit KV catalog
+        """
+        with tempfile.TemporaryDirectory() as td:
+            eng = _FakeEngine(Path(td))
+            # Pre-populate 6 unrelated categories first so the two merged categories sit at positions #7 and #8!
+            for idx in range(6):
+                other_lid = eng.create_lobe(f"背景分类{idx}", description=f"背景分类描述{idx}")["lobe"]["lobe_id"]
+                eng.implant_memory(f"背景记录 {idx}", lobe_id=other_lid)
+
+            src_lid = eng.create_lobe(
+                "neuroqwen-memory",
+                description="旧版 NeuroQwen 记忆分类",
+            )["lobe"]["lobe_id"]
+            dst_lid = eng.create_lobe(
+                "neuroqwen_v9",
+                description="NeuroQwen v9 核心架构与模块记忆",
+            )["lobe"]["lobe_id"]
+
+            shared_doc = "【代码结构与对外接口】Python 包 neuroqwen/ 核心模块分工：surgery.py / layers.py / engram_v9.py"
+            eng.implant_memory("neuroqwen_v9 既有架构记录 #1", lobe_id=dst_lid, created_at=1700000010.0)
+            eng.implant_memory(shared_doc, lobe_id=dst_lid, created_at=1700000020.0)
+
+            # Implant 45 memories in source category (1 duplicate + 44 unique), exceeding the 40-row prompt preview!
+            eng.implant_memory(shared_doc, lobe_id=src_lid, created_at=1700000100.0)
+            for i in range(2, 46):
+                eng.implant_memory(f"neuroqwen-memory 历史笔记条目 #{i}", lobe_id=src_lid, created_at=1700000100.0 + i)
+
+            hub = CoreRouterManager()
+            hub.sync_router_catalog(eng)
+            rlid = hub.find_router_lobe_id(eng)
+            self.assertIsNotNone(rlid)
+            self.assertTrue(any("neuroqwen-memory" in r["raw_text"] for r in eng.list_lobe_engrams(rlid)))
+
+            # Stage-1 puts both categories in target_lobe_ids with source_lobe_id="" (or explicit source_lobe_id)
+            eng.scripted_router_json = {
+                "reason": "用户要求把 neuroqwen-memory 与 neuroqwen_v9 的记忆合并",
+                "action": "move_memory",
+                "source_lobe_id": "",
+                "target_lobe_ids": [src_lid, dst_lid],
+                "target_engram_id": None,
+            }
+            eng.scripted_move_plan_json = {
+                "confirm_move": True,
+                "reason": "将 neuroqwen-memory 全量合并至 neuroqwen_v9 并清理空原分类",
+                "source_lobe_id": src_lid,
+                "source_engram_ids": [],
+                "move_all_from_source": True,
+                "delete_source_lobe": True,
+                "dest_lobe_id": dst_lid,
+                "new_lobe_name": "",
+                "new_lobe_description": "",
+                "cancel_reply": "",
+            }
+
+            user_req = "把这两个的记忆合并\n\nneuroqwen-memory\n\nneuroqwen_v9"
+            done = [
+                e for e in hub.stream_routed_request(eng, user_req, thinking_level="low")
+                if e.get("done")
+            ][-1]
+            rr = done["router_result"]
+            self.assertTrue(rr["ok"])
+            self.assertEqual(rr["action"], "move_memory")
+            self.assertTrue(rr["moved_all_from_source"])
+            self.assertTrue(rr["source_lobe_deleted"])
+            self.assertEqual(rr["deduplicated_count"], 1)
+            self.assertEqual(len(rr["source_engram_ids"]), 45)
+            self.assertEqual(rr["source_engram_ids"][:3], [1, 2, 3])
+
+            # Stage-2 Move Planner saw both #7/#8 categories despite 6 earlier categories, and got >=512 thought budget!
+            move_call = next(c for c in eng.chat_calls if c["message"].startswith(MOVE_PLAN_MARK))
+            self.assertGreaterEqual(int(move_call["thinking_budget"] or 0), 512)
+            self.assertIn(f"lobe_id={src_lid}", move_call["message"])
+            self.assertIn(f"lobe_id={dst_lid}", move_call["message"])
+            self.assertIn("当前共 45 条现存记忆", move_call["message"])
+
+            # Destination now holds 2 original + 44 unique migrated = 46 memories in ascending chronological order!
+            self.assertNotIn(src_lid, eng.lobes)
+            self.assertEqual(len(eng.engrams[dst_lid]), 46)
+            dst_texts = [eng.engrams[dst_lid][eid]["raw_text"] for eid in sorted(eng.engrams[dst_lid].keys())]
+            self.assertEqual(dst_texts[2], "neuroqwen-memory 历史笔记条目 #2")
+            self.assertEqual(dst_texts[-1], "neuroqwen-memory 历史笔记条目 #45")
+
+            # 3-bit KV Core Router catalog automatically dropped the deleted source category!
+            router_texts = [r["raw_text"] for r in eng.list_lobe_engrams(rlid)]
+            self.assertFalse(any("neuroqwen-memory" in t for t in router_texts))
+            self.assertTrue(any("neuroqwen_v9" in t for t in router_texts))
+
+    def test_halfway_partial_move_followed_by_move_all_recovers_remaining_engrams_cleanly(self) -> None:
+        """
+        Exact reproduction of the two-turn transcript bug:
+          - Turn 1 moved only #1 and #2 out of `neuroqwen-memory`, leaving #3 (`原分类剩余记忆：1 条`)
+            behind a >220-char assistant receipt.
+          - Turn 2 user says `全部迁移过去`:
+              * `_build_history_digest` preserves the `原分类剩余记忆：1 条` tail instead of clipping it off at 140 chars;
+              * Stage-2 Move Planner sees `现有编号=[#3]` (never stale `#1, #2`) and `move_all_from_source: true`;
+              * Remaining memory `#3` migrates into `neuroqwen_v9` without `engram_not_found`.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            eng = _FakeEngine(Path(td))
+            src_lid = eng.create_lobe("neuroqwen-memory", description="旧记忆分类")["lobe"]["lobe_id"]
+            dst_lid = eng.create_lobe("neuroqwen_v9", description="新记忆分类")["lobe"]["lobe_id"]
+            long_m1 = (
+                "【代码结构与对外接口】\nPython 包 neuroqwen/，核心模块分工：\n"
+                "surgery.py：基底（模型加载、层嫁接、提示词、logits processors）\n"
+                "layers.py：持久突触注意力层本体\n"
+                "engram_v9.py：引擎（分区、索引、ingest、召回、固结、chat，单文件约 73 万字节）\n"
+                "salience.py：判断什么值得记以及以何分辨率记\n"
+                "memory_hub.py：全局核心路由与并发调度器"
+            )
+            eng.implant_memory(long_m1, lobe_id=src_lid)  # #1
+            eng.implant_memory("第二条：Splash 1.7.7 零反量化注意力加速细节", lobe_id=src_lid)  # #2
+            eng.implant_memory("第三条：MCP 异步任务轮询与 60 分钟结果保留机制", lobe_id=src_lid)  # #3
+
+            hub = CoreRouterManager()
+
+            # Turn 1: simulate an older partial move that only listed [1, 2]
+            eng.scripted_router_json = {
+                "reason": "合并记忆分类",
+                "action": "move_memory",
+                "source_lobe_id": src_lid,
+                "target_lobe_ids": [dst_lid],
+                "target_engram_id": None,
+            }
+            eng.scripted_move_plan_json = {
+                "confirm_move": True,
+                "reason": "先迁移 #1、#2",
+                "source_lobe_id": src_lid,
+                "source_engram_ids": [1, 2],
+                "move_all_from_source": False,
+                "delete_source_lobe": False,
+                "dest_lobe_id": dst_lid,
+                "new_lobe_name": "",
+                "new_lobe_description": "",
+                "cancel_reply": "",
+            }
+            turn1_user = "把这两个的记忆合并\n\nneuroqwen-memory\n\nneuroqwen_v9"
+            done1 = [e for e in hub.stream_routed_request(eng, turn1_user) if e.get("done")][-1]
+            self.assertTrue(done1["router_result"]["ok"])
+            self.assertEqual(done1["router_result"]["remaining_source_memories"], 1)
+            self.assertEqual(list(eng.engrams[src_lid].keys()), [3])
+
+            history = [
+                {"role": "user", "content": turn1_user},
+                {"role": "assistant", "content": done1["answer"]},
+            ]
+            digest = _build_history_digest(history)
+            self.assertIn("原分类剩余记忆：1 条", digest)
+            self.assertLess(len(digest), 500)
+
+            # Turn 2: user says "全部迁移过去" with target_engram_id=None and source_engram_ids=[]
+            eng.scripted_router_json = {
+                "reason": "用户明确要求将 neuroqwen-memory 分类下的记忆全部迁移到 neuroqwen_v9 分类",
+                "action": "move_memory",
+                "source_lobe_id": src_lid,
+                "target_lobe_ids": [dst_lid],
+                "target_engram_id": None,
+            }
+            eng.scripted_move_plan_json = {
+                "confirm_move": True,
+                "reason": "前文合并尚余 1 条，用户要求全部迁移过去完成分类合并",
+                "source_lobe_id": src_lid,
+                "source_engram_ids": [],
+                "move_all_from_source": True,
+                "delete_source_lobe": True,
+                "dest_lobe_id": dst_lid,
+                "new_lobe_name": "",
+                "new_lobe_description": "",
+                "cancel_reply": "",
+            }
+            done2 = [
+                e for e in hub.stream_routed_request(eng, "全部迁移过去", history=history)
+                if e.get("done")
+            ][-1]
+            rr2 = done2["router_result"]
+            self.assertTrue(rr2["ok"])
+            self.assertEqual(rr2["source_engram_ids"], [3])
+            self.assertTrue(rr2["moved_all_from_source"])
+            self.assertTrue(rr2["source_lobe_deleted"])
+            self.assertNotIn(src_lid, eng.lobes)
+            self.assertEqual(len(eng.engrams[dst_lid]), 3)
+            move_prompt2 = [c["message"] for c in eng.chat_calls if c["message"].startswith(MOVE_PLAN_MARK)][-1]
+            self.assertIn("现有编号=[#3]", move_prompt2)
+            self.assertIn("原分类剩余记忆：1 条", move_prompt2)
+
+    def test_move_all_keep_empty_lobe_and_merge_already_empty_lobe_transfers_project(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng = _FakeEngine(Path(td))
+            src_lid = eng.create_lobe("旧项目分类", description="旧项目记忆")["lobe"]["lobe_id"]
+            eng.lobes[src_lid].project_name = "my_cool_proj"
+            dst_lid = eng.create_lobe("新项目汇总", description="新汇总分类")["lobe"]["lobe_id"]
+            eng.implant_memory("项目架构约定 A", lobe_id=src_lid)
+            eng.implant_memory("项目部署脚本 B", lobe_id=src_lid)
+
+            hub = CoreRouterManager()
+
+            # 1) Move all entries while keeping the empty source category (`delete_source_lobe=False`, `"all"` sentinel)
+            eng.scripted_router_json = {
+                "action": "move_memory",
+                "source_lobe_id": src_lid,
+                "target_lobe_ids": [dst_lid],
+                "target_engram_id": None,
+            }
+            eng.scripted_move_plan_json = {
+                "confirm_move": True,
+                "reason": "全部迁移但保留原空分类",
+                "source_lobe_id": src_lid,
+                "source_engram_ids": ["all"],
+                "move_all_from_source": False,
+                "delete_source_lobe": False,
+                "dest_lobe_id": dst_lid,
+                "new_lobe_name": "",
+                "new_lobe_description": "",
+                "cancel_reply": "",
+            }
+            done1 = [e for e in hub.stream_routed_request(eng, "把旧项目分类的记忆全部移到新项目汇总，保留原分类") if e.get("done")][-1]
+            rr1 = done1["router_result"]
+            self.assertTrue(rr1["ok"])
+            self.assertTrue(rr1["moved_all_from_source"])
+            self.assertFalse(rr1["source_lobe_deleted"])
+            self.assertIn(src_lid, eng.lobes)
+            self.assertEqual(len(eng.engrams[src_lid]), 0)
+            self.assertEqual(len(eng.engrams[dst_lid]), 2)
+
+            # 2) Merging the now-empty source category removes it and adopts its project binding onto dest_lid
+            eng.scripted_move_plan_json = {
+                "confirm_move": True,
+                "reason": "将已清空的旧项目分类合并移除",
+                "source_lobe_id": src_lid,
+                "source_engram_ids": [],
+                "move_all_from_source": True,
+                "delete_source_lobe": True,
+                "dest_lobe_id": dst_lid,
+                "new_lobe_name": "",
+                "new_lobe_description": "",
+                "cancel_reply": "",
+            }
+            done2 = [e for e in hub.stream_routed_request(eng, "把旧项目分类合并到新项目汇总") if e.get("done")][-1]
+            rr2 = done2["router_result"]
+            self.assertTrue(rr2["ok"])
+            self.assertTrue(rr2["source_lobe_deleted"])
+            self.assertNotIn(src_lid, eng.lobes)
+            self.assertEqual(eng.lobes[dst_lid].project_name, "my_cool_proj")
 
 
 class LoopScanRouterTests(unittest.TestCase):
@@ -2596,6 +2865,289 @@ class LoopScanRouterTests(unittest.TestCase):
             self.assertGreaterEqual(int(probe_calls[0]["thinking_budget"] or 0), 512)
             # Empty lobe never entered matched targets
             self.assertNotIn(lid_empty, done["router_result"]["target_lobe_ids"])
+
+
+class McpWorkflowAndSplitMonitorTests(unittest.TestCase):
+    """Tests for pre-task query / post-task write MCP guidance, log deletion endpoints, and split live monitor UI."""
+
+    def test_mcp_instructions_and_tools_enforce_query_before_and_store_after_workflow(self) -> None:
+        from neuroqwen.mcp_hub import TOOL_ACTION_MAP, handle_mcp_jsonrpc
+
+        async def _noop(*_a, **_k):
+            return {}
+
+        init_res = asyncio.run(
+            handle_mcp_jsonrpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                dispatch_tool=_noop,
+            )
+        )
+        instructions = init_res["result"]["instructions"]
+        self.assertIn("MANDATORY AI MEMORY WORKFLOW", instructions)
+        self.assertIn("BEFORE starting any task", instructions)
+        self.assertIn("AFTER completing the task", instructions)
+        self.assertIn("AI MEMORY WRITING GUIDELINES", instructions)
+
+        by_name = {t["name"]: t for t in MCP_TOOLS}
+        for name in TOOL_ACTION_MAP:
+            desc = by_name[name]["description"]
+            self.assertIn("AI 任务执行记忆闭环规范", desc, name)
+            self.assertIn("执行任务前先查询记忆", desc, name)
+            self.assertIn("执行任务后将记忆存储过去", desc, name)
+            self.assertIn("AI 写入记忆描述规范", desc, name)
+
+        add_tool = by_name["memory_add"]
+        self.assertIn("AI 写入记忆描述撰写规范", add_tool["description"])
+        self.assertIn("AI 写入记忆的自然语言描述", add_tool["inputSchema"]["properties"]["request"]["description"])
+        self.assertIn("任务执行前必调", by_name["memory_query"]["description"])
+
+    def test_delete_single_and_all_mcp_logs_while_protecting_active_records(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = srv.create_app(None, state_root=Path(td))
+            with TestClient(app) as client:
+                # Locate scheduler via status/routes: seed completed & active records directly on disk + reload app
+                logs_path = Path(td) / "mcp_call_logs.json"
+                logs_path.write_text(
+                    json.dumps(
+                        [
+                            {
+                                "call_id": "mcp_old1",
+                                "seq": 1,
+                                "created_at": 1700000001.0,
+                                "client_name": "codex",
+                                "tool_name": "memory_query",
+                                "request_text": "先查询架构约定",
+                                "status": "completed",
+                                "result": "已有架构规范 A",
+                                "project": "neuroqwen_v9",
+                            },
+                            {
+                                "call_id": "mcp_old2",
+                                "seq": 2,
+                                "created_at": 1700000002.0,
+                                "client_name": "claude_code",
+                                "tool_name": "memory_add",
+                                "request_text": "任务完成后记录模块改动",
+                                "status": "completed",
+                                "result": "已存入 #2",
+                                "project": "neuroqwen_v9",
+                            },
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+
+            app2 = srv.create_app(None, state_root=Path(td))
+            with TestClient(app2) as client2:
+                st = client2.get("/api/mcp/status").json()
+                # Newest call (#2) must be first (at the top)
+                self.assertEqual([c["call_id"] for c in st["calls"]], ["mcp_old2", "mcp_old1"])
+                self.assertEqual(st["calls"][0]["project"], "neuroqwen_v9")
+
+                # Delete single record without model loaded
+                del_one = client2.delete("/api/mcp/logs/mcp_old2")
+                self.assertEqual(del_one.status_code, 200)
+                self.assertEqual(del_one.json()["removed"], 1)
+
+                missing = client2.delete("/api/mcp/logs/mcp_nonexistent")
+                self.assertEqual(missing.status_code, 404)
+
+                st_after = client2.get("/api/mcp/status").json()
+                self.assertEqual([c["call_id"] for c in st_after["calls"]], ["mcp_old1"])
+
+                # Clear remaining logs
+                del_all = client2.delete("/api/mcp/logs")
+                self.assertEqual(del_all.status_code, 200)
+                self.assertEqual(del_all.json()["removed"], 1)
+                self.assertEqual(client2.get("/api/mcp/status").json()["calls"], [])
+
+        # Also verify scheduler protects active in-flight records from single delete
+        with tempfile.TemporaryDirectory() as td2:
+            sched = MemoryRequestScheduler(Path(td2))
+            active_rec = sched.create_record(
+                client_name="codex",
+                tool_name="memory_query",
+                request_text="正在执行的查询",
+                project="demo",
+            )
+            active_rec.status = "running"
+            active_rec.started_at = time.time() - 0.2
+            self.assertGreater(active_rec.to_dict()["live_exec_ms"], 0.0)
+            res_active = sched.delete_log(active_rec.call_id)
+            self.assertFalse(res_active["ok"])
+            self.assertEqual(res_active["reason"], "active")
+            self.assertEqual(sched.clear_logs(), 0)
+            self.assertEqual(len(sched.snapshot()["calls"]), 1)
+
+    def test_split_mcp_call_monitor_ui_orders_newest_top_and_streams_live(self) -> None:
+        import re
+        import shutil
+        import subprocess
+
+        html = srv.STUDIO_HTML
+        for token in (
+            'id="mcpMonitorSplit"',
+            'id="mcpCallList"',
+            'id="mcpLatestMemoryBar"',
+            'id="mcpCallDetail"',
+            'id="deleteSelectedMcpLogBtn"',
+            'id="clearMcpLogsBtn"',
+            "deleteSelectedMcpLog()",
+            "clearMcpLogs()",
+        ):
+            self.assertIn(token, html, token)
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node not installed")
+
+        script = re.findall(r"<script>(.*?)</script>", html, re.S)[0]
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const script = fs.readFileSync(process.argv[2], 'utf8');
+
+function makeEl(id) {
+  const el = {
+    id,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    className: '',
+    title: '',
+    checked: true,
+    disabled: false,
+    open: false,
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+    style: {},
+    attrs: {},
+    options: [],
+    children: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] || null; },
+    appendChild(child) { this.children.push(child); return child; },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    },
+    get firstChild() { return this.children[0] || null; },
+    get lastChild() { return this.children[this.children.length - 1] || null; },
+    add(opt) { this.options.push(opt); },
+    querySelector() { return makeEl('sub'); },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    focus() {},
+  };
+  return el;
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+// Allow innerHTML template lookup for detail sub-elements by registering IDs parsed on write
+const origMakeEl = makeEl;
+function registerHtmlIds(htmlStr) {
+  const re = /id="([^"]+)"/g;
+  let m;
+  while ((m = re.exec(String(htmlStr || '')))) {
+    if (!elements.has(m[1])) elements.set(m[1], origMakeEl(m[1]));
+  }
+}
+
+const sandbox = {
+  console: { log() {}, warn() {}, error() {} },
+  document: {
+    getElementById: getEl,
+    createElement: (tag) => makeEl(tag),
+    querySelector: () => makeEl('q'),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  },
+  window: { addEventListener() {}, location: { origin: 'http://127.0.0.1:8765' } },
+  navigator: { clipboard: { writeText: async () => {} } },
+  localStorage: { getItem: () => null, setItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {} },
+  Option: function(text, value) { return { text, value }; },
+  setTimeout: () => 0,
+  clearTimeout() {},
+  fetch: async () => ({ ok: true, json: async () => ({ models: [], lobes: [], synapses: [] }) }),
+};
+sandbox.window.document = sandbox.document;
+sandbox.globalThis = sandbox;
+
+// Hook mcpCallDetail innerHTML setter so detail child IDs are discoverable
+const detailWrap = getEl('mcpCallDetail');
+let detailHtml = '';
+Object.defineProperty(detailWrap, 'innerHTML', {
+  get() { return detailHtml; },
+  set(v) { detailHtml = String(v || ''); registerHtmlIds(detailHtml); },
+});
+
+vm.runInNewContext(script, sandbox);
+
+// Pass unsorted calls: seq 1 (older query) and seq 2 (newest active streaming write)
+sandbox.renderMcpCallMonitor([
+  {
+    call_id: 'mcp_1', seq: 1, client_name: 'codex', tool_name: 'memory_query',
+    request_text: '[项目: demo] 任务前查询登录模块架构', status: 'completed',
+    action: 'query', target_lobe_ids: ['v9lobe_1'], target_lobe_names: ['demo'],
+    thinking: '匹配 demo 分类', result: '登录采用 Redis 会话。',
+    created_time_str: '2026-12-09 10:00:00', queue_wait_ms: 5, exec_ms: 420
+  },
+  {
+    call_id: 'mcp_2', seq: 2, client_name: 'claude_code', tool_name: 'memory_add',
+    request_text: '[项目: demo] 任务后记录：新增滑动过期刷新', status: 'running',
+    action: 'add_memory', target_lobe_ids: ['v9lobe_1'], target_lobe_names: ['demo'],
+    thinking: '正在提炼写入内容…', result: '### 正在流式写入记忆\n- Redis TTL 30m',
+    created_time_str: '2026-12-09 10:01:00', queue_wait_ms: 2, live_exec_ms: 680
+  }
+]);
+
+const listEl = getEl('mcpCallList');
+if (listEl.children.length !== 2) throw new Error('expected 2 rows');
+// Left list MUST place newest (#2) at index 0 (top)
+if (listEl.children[0].getAttribute('data-call-id') !== 'mcp_2') {
+  throw new Error('newest call must be at top of left list');
+}
+// Auto-follow selects newest streaming call (#2), disabling delete on active call
+if (!getEl('deleteSelectedMcpLogBtn').disabled) {
+  throw new Error('active streaming call should disable single-record delete');
+}
+if (!getEl('mcpLatestMemoryBar').innerHTML.includes('#2')) {
+  throw new Error('latest memory bar must highlight newest call #2 at top');
+}
+if (!getEl('mcpDetResMd').innerHTML.includes('Redis TTL 30m')) {
+  throw new Error('right panel must render streaming markdown output');
+}
+
+// Selecting older completed call (#1) enables single delete and keeps #2 in top latest bar
+sandbox.selectMcpCall('mcp_1');
+if (getEl('deleteSelectedMcpLogBtn').disabled) {
+  throw new Error('completed call should enable single-record delete');
+}
+if (!getEl('mcpLatestMemoryBar').innerHTML.includes('mcp_2')) {
+  throw new Error('latest memory bar should offer jump back to newest live call #2');
+}
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as sf, \
+             tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as hf:
+            sf.write(script)
+            hf.write(harness)
+            sp, hp = sf.name, hf.name
+        try:
+            res = subprocess.run([node, hp, sp], capture_output=True, text=True, timeout=30)
+        finally:
+            Path(sp).unlink(missing_ok=True)
+            Path(hp).unlink(missing_ok=True)
+        self.assertEqual(res.returncode, 0, res.stderr[:2000])
 
 
 if __name__ == "__main__":

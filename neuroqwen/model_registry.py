@@ -92,7 +92,7 @@ class RegisteredModel:
 #: letting a genuinely unsupported one through to `mlx_lm.load`, which raises a
 #: precise error of its own.
 _FALLBACK_MODEL_TYPES = frozenset({
-    "qwen3_5", "qwen3_5_moe", "qwen3", "qwen3_moe", "qwen2", "qwen2_moe",
+    "qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe", "qwen3", "qwen3_moe", "qwen2", "qwen2_moe",
     "gemma4", "gemma4_text", "gemma4_unified", "gemma3", "gemma3_text", "gemma2",
     "llama", "mistral", "mixtral", "phi", "phi3", "phimoe", "gpt_oss",
     "deepseek_v2", "deepseek_v3", "glm4", "glm4_moe", "cohere", "cohere2",
@@ -201,7 +201,7 @@ def classify_model_family(
             "qwen3_5",
             f"Prism Hadamard 2-bit · Qwen3.5/3.8 线性GDN+全注意力混合突触{moe_tag}",
         )
-    if mt in ("qwen3_5", "qwen3_5_moe") or tt.startswith("qwen3_5"):
+    if mt in ("qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe") or tt.startswith(("qwen3_5", "qwen3_8")):
         moe_tag = " · MoE" if is_moe else ""
         return "qwen3_5", f"Qwen3.5/3.8 线性GDN+全注意力混合突触{moe_tag}"
     if mt in ("gemma4", "gemma4_text", "gemma4_unified") or tt.startswith("gemma4"):
@@ -341,8 +341,10 @@ class LocalModelRegistry:
     """
 
     PRIORITY_PREFIXES: Tuple[str, ...] = (
+        "Qwen3.8-9B",
         "Qwen3.5-9B-4bit",
         "Qwen3.5-9B-MLX",
+        "Qwen3.5-4B",
         "Ternary-Bonsai-2.5",
         "gemma-4-E4B",
         "gemma-4-12B",
@@ -375,6 +377,7 @@ class LocalModelRegistry:
         #: "the studio fetched this for me" after a restart.
         self.downloaded_paths: List[str] = []
         self.active_model_id: str = DEFAULT_QWEN9B_ID
+        self.active_model_path: str = ""
 
         self._load_saved_custom_paths()
         self.refresh_local_models(initial_model_path=initial_model_path)
@@ -384,6 +387,12 @@ class LocalModelRegistry:
             return
         try:
             data = json.loads(self.registry_file.read_text(encoding="utf-8"))
+            saved_active = str(data.get("active_model_id") or "").strip()
+            if saved_active:
+                self.active_model_id = saved_active
+            saved_active_path = str(data.get("active_model_path") or "").strip()
+            if saved_active_path:
+                self.active_model_path = saved_active_path
             self.custom_paths = [
                 str(p) for p in data.get("custom_paths", []) if str(p).strip()
             ]
@@ -396,8 +405,12 @@ class LocalModelRegistry:
             self.downloaded_paths = []
 
     def _save_registry(self) -> None:
+        active_obj = self.models.get(self.active_model_id)
+        if active_obj is not None:
+            self.active_model_path = active_obj.path
         data = {
             "active_model_id": self.active_model_id,
+            "active_model_path": self.active_model_path,
             "custom_paths": list(dict.fromkeys(self.custom_paths)),
             "downloaded_paths": list(dict.fromkeys(self.downloaded_paths)),
             "updated_at": time.time(),
@@ -592,6 +605,7 @@ class LocalModelRegistry:
     def set_active_model(self, model_id: str) -> None:
         if model_id in self.models:
             self.active_model_id = model_id
+            self.active_model_path = self.models[model_id].path
             self._save_registry()
 
     def _sort_rank(self, m: RegisteredModel) -> Tuple[int, int, str]:

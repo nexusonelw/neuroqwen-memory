@@ -3,7 +3,9 @@
  * Export the explainer to MP4, frame by frame (no npm dependencies).
  *
  *   node tools/export_mp4.js [--lang both|zh|en|off] [--fps 30] [--workers 4] [--out dist/neuroqwen-memory.mp4]
- *                            [--audio audio/soundtrack.m4a] [--from 0] [--to <end>]
+ *                            [--audio audio/soundtrack.m4a] [--from 0] [--to <end>] [--root .]
+ *   node tools/export_mp4.js --root router --out router/dist/memory-router-both.mp4   (the router film)
+ *   node tools/export_mp4.js --root short --size 1080x1920 --out short/dist/...mp4   (the vertical cut)
  *   node tools/export_mp4.js --check 1 [--lang en]   (sweep every frame for errors / NaN)
  *   node tools/export_mp4.js --stills 12,96.3 --stills-dir /tmp/stills   (PNG frames only)
  *
@@ -21,11 +23,18 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { pathToFileURL } = require('url');
 
-const root = path.resolve(__dirname, '..');
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith('--') ? acc.concat([[a.slice(2), all[i + 1]]]) : acc), [])
 );
+// --root points at the film to export: this folder by default, or e.g. `--root router`.
+const root = path.resolve(args.root || path.resolve(__dirname, '..'));
 const FPS = +(args.fps || 30);
+// --size WxH: the picture the headless browser renders (9:16 films pass --size 1080x1920)
+const SIZE = (function () {
+  const m = String(args.size || '1920x1080').match(/^(\d+)x(\d+)$/);
+  if (!m) throw new Error('--size must look like 1080x1920');
+  return { w: +m[1], h: +m[2] };
+})();
 const WORKERS = +(args.workers || Math.max(1, Math.min(6, os.cpus().length >> 1)));
 const LANG = args.lang || 'both';
 const OUT = path.resolve(args.out || path.join(root, 'dist', `neuroqwen-memory-${LANG}.mp4`));
@@ -42,7 +51,7 @@ async function launch(id) {
   const proc = spawn(CHROME, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--hide-scrollbars', '--mute-audio',
-    '--force-device-scale-factor=1', '--window-size=1920,1080', '--allow-file-access-from-files',
+    '--force-device-scale-factor=1', `--window-size=${SIZE.w},${SIZE.h}`, '--allow-file-access-from-files',
     'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
   const wsUrl = await new Promise((resolve, reject) => {
@@ -80,7 +89,11 @@ async function launch(id) {
     close() {
       try { ws.close(); } catch (e) { /* ignore */ }
       proc.kill('SIGKILL');
-      fs.rmSync(profile, { recursive: true, force: true });
+      // Chrome can still be flushing its profile as it dies: retry, and never
+      // let a leftover temp directory fail the export.
+      try {
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      } catch (e) { /* a temp dir the OS will clean up */ }
     },
   };
 }
@@ -93,7 +106,7 @@ async function evaluate(page, expr) {
 
 async function openPlayer(id) {
   const b = await launch(id);
-  await b.page('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+  await b.page('Emulation.setDeviceMetricsOverride', { width: SIZE.w, height: SIZE.h, deviceScaleFactor: 1, mobile: false });
   const url = pathToFileURL(path.join(root, 'index.html')).href + `?ui=0&music=0&lang=${LANG}`;
   await b.page('Page.navigate', { url });
   for (let i = 0; i < 200; i++) {

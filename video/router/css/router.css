@@ -1,0 +1,15 @@
+/*
+ * Memory-router film · a thin layer over ../css/style.css.
+ * Same type and controls as the first explainer; the accent leans amber,
+ * because every chapter here turns on the router's own light.
+ */
+:root {
+  --cyan: #38e1ff;
+  --amber: #fbbf24;
+}
+#bigPlay .ring {
+  background: radial-gradient(circle at 30% 30%, rgba(251, 191, 36, 0.95), rgba(56, 225, 255, 0.9));
+  box-shadow: 0 0 60px rgba(251, 191, 36, 0.4);
+}
+#barFill { background: linear-gradient(90deg, var(--amber), var(--cyan)); }
+#chapters .n { color: var(--amber); }
